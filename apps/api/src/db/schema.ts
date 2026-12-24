@@ -363,6 +363,10 @@ export const serviceRequests = pgTable(
       sql`${table.type} IN ('CALL_STAFF', 'REQUEST_BILL', 'OTHER')`,
     ),
     check("ck_service_requests_status", sql`${table.status} IN ('OPEN', 'RESOLVED')`),
+    // Chống race condition: mỗi phiên bàn chỉ có tối đa 1 yêu cầu CALL_STAFF đang OPEN
+    uniqueIndex("ux_service_requests_one_open_call_staff")
+      .on(table.tableSessionId)
+      .where(sql`${table.type} = 'CALL_STAFF' AND ${table.status} = 'OPEN'`),
     index("ix_service_requests_store_open").on(table.storeId, table.status, table.createdAt),
   ],
 );

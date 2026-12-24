@@ -1,9 +1,33 @@
 import { DEFAULT_GEOFENCE_RADIUS_M } from "@ordering-at-table/shared";
 import Fastify, { type FastifyInstance } from "fastify";
+import type { GuestRepository } from "./modules/guest/guest.repository.js";
+import { registerGuestRoutes } from "./modules/guest/guest.routes.js";
+import { createGuestService } from "./modules/guest/guest.service.js";
 
-export function buildApp(): FastifyInstance {
+export interface BuildAppOptions {
+  guestRepository?: GuestRepository;
+  corsOrigin?: string;
+}
+
+export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const app = Fastify({
     logger: process.env.NODE_ENV !== "test",
+  });
+
+  const allowedOrigin = options.corsOrigin ?? process.env.CORS_ORIGIN ?? "http://localhost:5173";
+
+  app.addHook("onRequest", async (request, reply) => {
+    const requestOrigin = request.headers.origin;
+    if (requestOrigin && (allowedOrigin === "*" || requestOrigin === allowedOrigin)) {
+      reply.header("Access-Control-Allow-Origin", requestOrigin);
+      reply.header("Vary", "Origin");
+      reply.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+      reply.header("Access-Control-Allow-Headers", "Content-Type,Authorization");
+    }
+
+    if (request.method === "OPTIONS") {
+      return reply.code(204).send();
+    }
   });
 
   app.get("/health", async () => {
@@ -14,6 +38,11 @@ export function buildApp(): FastifyInstance {
       timestamp: new Date().toISOString(),
     };
   });
+
+  if (options.guestRepository) {
+    const guestService = createGuestService(options.guestRepository);
+    registerGuestRoutes(app, guestService);
+  }
 
   return app;
 }
