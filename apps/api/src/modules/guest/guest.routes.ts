@@ -4,6 +4,7 @@ import {
   createGuestOrderBodySchema,
   openTableSessionBodySchema,
   qrTokenParamsSchema,
+  requestBillBodySchema,
   sessionIdParamsSchema,
 } from "@ordering-at-table/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
@@ -63,6 +64,17 @@ export function registerGuestRoutes(app: FastifyInstance, guestService: GuestSer
       const params = sessionIdParamsSchema.parse(request.params);
       const body = callStaffBodySchema.parse(request.body ?? {});
       const result = await guestService.callStaff(params.sessionId, body);
+      return reply.code(result.created ? 201 : 200).send(result);
+    } catch (error) {
+      return handleRouteError(reply, error);
+    }
+  });
+
+  app.post("/api/public/sessions/:sessionId/request-bill", async (request, reply) => {
+    try {
+      const params = sessionIdParamsSchema.parse(request.params);
+      const body = requestBillBodySchema.parse(request.body ?? {});
+      const result = await guestService.requestBill(params.sessionId, body);
       return reply.code(result.created ? 201 : 200).send(result);
     } catch (error) {
       return handleRouteError(reply, error);

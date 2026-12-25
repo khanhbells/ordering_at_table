@@ -11,16 +11,20 @@ import {
   MAX_CART_ITEM_QUANTITY,
   ORDER_ITEM_NOTE_MAX_LENGTH,
   ORDER_NOTE_MAX_LENGTH,
+  type PaymentMethod,
   type UnavailableOrderItemDetail,
+  calculateBillBreakdown,
   calculateSessionSubtotalAmount,
 } from "@ordering-at-table/shared";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ModalDialog } from "../components/ModalDialog.js";
+import { VietQrCard } from "../components/VietQrCard.js";
 import {
   ApiClientError,
   fetchGuestMenu,
   openTableSession,
   requestCallStaff,
+  requestGuestBill,
   submitGuestOrder,
 } from "../lib/api.js";
 import {
@@ -74,6 +78,12 @@ const QUICK_STAFF_NOTES = [
   "Xin thêm đá / nước lọc",
 ] as const;
 
+const QUICK_BILL_NOTES = [
+  "Thanh toán chuyển khoản VietQR",
+  "Thanh toán tiền mặt tại bàn",
+  "Xuất hóa đơn công ty",
+] as const;
+
 function parseUnavailableItems(
   details: Record<string, unknown> | undefined,
 ): UnavailableOrderItemDetail[] {
@@ -118,6 +128,7 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
   const [session, setSession] = useState<GuestTableSessionInfo | null>(null);
   const [geofence, setGeofence] = useState<GuestGeofenceResult | null>(null);
   const [activeCallStaff, setActiveCallStaff] = useState<GuestServiceRequestInfo | null>(null);
+  const [activeBillRequest, setActiveBillRequest] = useState<GuestServiceRequestInfo | null>(null);
 
   const [activeTab, setActiveTab] = useState<"MENU" | "ORDERS">("MENU");
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>("ALL");
@@ -142,6 +153,13 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
   const [callNote, setCallNote] = useState("");
   const [callError, setCallError] = useState<string | null>(null);
   const [callingStaff, setCallingStaff] = useState(false);
+
+  // Request bill modal state
+  const [billModalOpen, setBillModalOpen] = useState(false);
+  const [billMethod, setBillMethod] = useState<PaymentMethod>("BANK_TRANSFER");
+  const [billNote, setBillNote] = useState("");
+  const [billError, setBillError] = useState<string | null>(null);
+  const [requestingBill, setRequestingBill] = useState(false);
 
   const [feedbackBanner, setFeedbackBanner] = useState<{
     tone: "success" | "info" | "error";
@@ -196,6 +214,10 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
         setActiveCallStaff(
           menuResponse.activeCallStaffRequest ?? sessionResponse.activeCallStaffRequest,
         );
+        setActiveBillRequest(menuResponse.activeBillRequest);
+        if (!menuResponse.store.vietqr) {
+          setBillMethod("CASH");
+        }
       } catch (error) {
         if (error instanceof ApiClientError) {
           setBlocked({
@@ -226,6 +248,7 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
         setMenuData(updated);
         setSession(updated.session);
         setActiveCallStaff(updated.activeCallStaffRequest);
+        setActiveBillRequest(updated.activeBillRequest);
       } catch (error) {
         if (manual) {
           const message =
@@ -278,6 +301,16 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
   }, [menuData, selectedCategoryId]);
 
   const cartTotals = useMemo(() => calculateCartTotals(cart), [cart]);
+
+  const guestBillBreakdown = useMemo(
+    () =>
+      calculateBillBreakdown({
+        subtotalAmount: menuData?.sessionSubtotalAmount ?? 0,
+        discountAmount: 0,
+        taxRateBps: menuData?.store.taxRateBps ?? 0,
+      }),
+    [menuData?.sessionSubtotalAmount, menuData?.store.taxRateBps],
+  );
 
   const draftItemTotal = useMemo(
     () => computeDraftItemTotal(selectedItem, draftOptionIds, draftQuantity),
@@ -444,6 +477,7 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
         if (error.code === "SESSION_CLOSED" || error.code === "SESSION_NOT_FOUND") {
           setSession(null);
           setActiveCallStaff(null);
+          setActiveBillRequest(null);
           setCartModalOpen(false);
           setCartError(null);
           setFeedbackBanner({ tone: "error", text: error.message });
@@ -515,6 +549,7 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
         if (error.code === "SESSION_CLOSED" || error.code === "SESSION_NOT_FOUND") {
           setSession(null);
           setActiveCallStaff(null);
+          setActiveBillRequest(null);
           setCallModalOpen(false);
           setCallError(null);
           setFeedbackBanner({ tone: "error", text: error.message });
@@ -526,6 +561,83 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
       }
     } finally {
       setCallingStaff(false);
+    }
+  };
+
+  const openBillModal = () => {
+    setFeedbackBanner(null);
+    setBillError(null);
+    setBillMethod(menuData?.store.vietqr ? "BANK_TRANSFER" : "CASH");
+    setBillModalOpen(true);
+  };
+
+  const handleSubmitRequestBill = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!session) {
+      setBillModalOpen(false);
+      setBillError(null);
+      setFeedbackBanner({
+        tone: "error",
+        text: "Phiên bàn hiện không còn hoạt động. Vui lòng mở lại phiên bàn.",
+      });
+      return;
+    }
+
+    if (billNote.length > CALL_STAFF_NOTE_MAX_LENGTH) {
+      setBillError(`Ghi chú không được vượt quá ${CALL_STAFF_NOTE_MAX_LENGTH} ký tự.`);
+      return;
+    }
+
+    setRequestingBill(true);
+    setBillError(null);
+    setFeedbackBanner(null);
+
+    try {
+      const coords = await getBrowserCoordinates(3500);
+      const response = await requestGuestBill(session.id, {
+        preferredMethod: billMethod,
+        ...(billNote.trim() ? { note: billNote.trim() } : {}),
+        ...(coords
+          ? {
+              latitude: coords.latitude,
+              longitude: coords.longitude,
+              accuracyMeters: coords.accuracyMeters ?? null,
+            }
+          : {}),
+        ...(pinInput.trim() ? { sessionPin: pinInput.trim() } : {}),
+      });
+
+      setSession(response.session);
+      setActiveBillRequest(response.request);
+      setGeofence(response.geofence);
+      setBillModalOpen(false);
+      setBillError(null);
+      setBillNote("");
+      setActiveTab("ORDERS");
+      setFeedbackBanner({
+        tone: response.alreadyOpen ? "info" : "success",
+        text: response.alreadyOpen
+          ? "Đã cập nhật yêu cầu thanh toán. Nhân viên sẽ ra hỗ trợ bạn ngay!"
+          : "Đã gửi yêu cầu thanh toán! Nhân viên đang chuẩn bị hóa đơn cho bàn bạn.",
+      });
+      void refreshMenuState(false);
+    } catch (error) {
+      if (error instanceof ApiClientError) {
+        if (error.code === "SESSION_CLOSED" || error.code === "SESSION_NOT_FOUND") {
+          setSession(null);
+          setActiveCallStaff(null);
+          setActiveBillRequest(null);
+          setBillModalOpen(false);
+          setBillError(null);
+          setFeedbackBanner({ tone: "error", text: error.message });
+        } else {
+          setBillError(error.message);
+        }
+      } else {
+        setBillError("Không thể gửi yêu cầu thanh toán. Vui lòng thử lại.");
+      }
+    } finally {
+      setRequestingBill(false);
     }
   };
 
@@ -661,6 +773,12 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
             {geofenceBadge && (
               <span className="rounded-full bg-amber-100 px-2.5 py-1 font-medium text-amber-800">
                 {geofenceBadge}
+              </span>
+            )}
+
+            {(session?.status === "BILL_REQUESTED" || activeBillRequest) && (
+              <span className="rounded-full bg-sky-100 px-2.5 py-1 font-semibold text-sky-900">
+                Đã gọi thanh toán
               </span>
             )}
           </div>
@@ -859,23 +977,78 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
       ) : (
         /* Ordered Rounds Tab */
         <main className="mx-auto max-w-2xl space-y-4 px-4 pt-4">
-          <section className="rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
-            <div className="flex items-center justify-between gap-3">
+          <section className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-stone-500">Tổng tạm tính cả bàn</p>
+                <p className="text-xs font-medium text-stone-500">Hóa đơn tạm tính cả bàn</p>
                 <p className="mt-0.5 text-xl font-bold text-amber-700">
-                  {formatVnd(menuData.sessionSubtotalAmount)}
+                  {formatVnd(guestBillBreakdown.totalAmount)}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab("MENU")}
-                className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100"
-              >
-                + Gọi thêm món
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("MENU")}
+                  className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  + Gọi thêm món
+                </button>
+                <button
+                  type="button"
+                  disabled={!session}
+                  onClick={openBillModal}
+                  className="rounded-xl bg-sky-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-800 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {activeBillRequest || session?.status === "BILL_REQUESTED"
+                    ? "Xem / Cập nhật thanh toán"
+                    : "Gọi thanh toán"}
+                </button>
+              </div>
             </div>
-            <p className="mt-2 text-[11px] text-stone-500">
+
+            <dl className="grid grid-cols-3 gap-2 rounded-xl bg-stone-50 p-3 text-xs">
+              <div>
+                <dt className="text-stone-500">Tạm tính</dt>
+                <dd className="mt-0.5 font-semibold text-stone-900">
+                  {formatVnd(guestBillBreakdown.subtotalAmount)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-stone-500">
+                  Thuế ({(guestBillBreakdown.taxRateBps / 100).toFixed(0)}%)
+                </dt>
+                <dd className="mt-0.5 font-semibold text-stone-900">
+                  {formatVnd(guestBillBreakdown.taxAmount)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-stone-500">Tổng dự kiến</dt>
+                <dd className="mt-0.5 font-bold text-amber-700">
+                  {formatVnd(guestBillBreakdown.totalAmount)}
+                </dd>
+              </div>
+            </dl>
+
+            {activeBillRequest && (
+              <div className="rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+                <span className="font-semibold">Đã gửi yêu cầu thanh toán</span>
+                {activeBillRequest.createdAt
+                  ? ` lúc ${formatRequestTime(activeBillRequest.createdAt)}`
+                  : ""}
+                {activeBillRequest.note ? ` · ${activeBillRequest.note}` : ""}
+              </div>
+            )}
+
+            {session && menuData.store.vietqr && guestBillBreakdown.totalAmount > 0 && (
+              <VietQrCard
+                vietqr={menuData.store.vietqr}
+                amount={guestBillBreakdown.totalAmount}
+                addInfo={session.sessionCode}
+                title="Quét VietQR để thanh toán"
+              />
+            )}
+
+            <p className="text-[11px] text-stone-500">
               Hiển thị chung toàn bộ các đợt gọi trong phiên bàn hiện tại (không tính món hoặc đơn
               đã hủy). Tự động cập nhật mỗi 8 giây.
             </p>
@@ -1035,6 +1208,21 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
               Gọi nhân viên
             </button>
           )}
+
+          <button
+            type="button"
+            disabled={!session}
+            onClick={openBillModal}
+            className={`shrink-0 rounded-xl px-3.5 py-2.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+              activeBillRequest || session?.status === "BILL_REQUESTED"
+                ? "border border-sky-300 bg-sky-50 text-sky-900 hover:bg-sky-100"
+                : "border border-sky-200 bg-white text-sky-800 hover:bg-sky-50"
+            }`}
+          >
+            {activeBillRequest || session?.status === "BILL_REQUESTED"
+              ? "Đã gọi bill"
+              : "Gọi tính tiền"}
+          </button>
 
           <button
             type="button"
@@ -1607,6 +1795,166 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
               className="rounded-xl bg-amber-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
             >
               {callingStaff ? "Đang gửi..." : "Xác nhận gọi nhân viên"}
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
+
+      {/* Request Bill Modal */}
+      <ModalDialog
+        open={billModalOpen}
+        onClose={() => {
+          if (!requestingBill) {
+            setBillModalOpen(false);
+            setBillError(null);
+          }
+        }}
+        ariaLabelledBy="request-bill-title"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 id="request-bill-title" className="text-lg font-bold text-stone-900">
+              Gọi thanh toán
+            </h2>
+            <p className="mt-0.5 text-xs text-stone-500">
+              {menuData.table.name} · Tổng dự kiến:{" "}
+              <span className="font-bold text-amber-700">
+                {formatVnd(guestBillBreakdown.totalAmount)}
+              </span>
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={requestingBill}
+            onClick={() => {
+              setBillModalOpen(false);
+              setBillError(null);
+            }}
+            aria-label="Đóng hộp thoại thanh toán"
+            className="rounded-lg border border-stone-200 px-2.5 py-1 text-sm text-stone-600 hover:bg-stone-100 disabled:opacity-50"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form className="mt-4 space-y-4" onSubmit={(event) => void handleSubmitRequestBill(event)}>
+          <div>
+            <p className="mb-2 text-xs font-semibold text-stone-700">
+              Chọn hình thức thanh toán dự kiến
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setBillError(null);
+                  setBillMethod("BANK_TRANSFER");
+                }}
+                className={`rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
+                  billMethod === "BANK_TRANSFER"
+                    ? "border-sky-600 bg-sky-50 text-sky-900"
+                    : "border-stone-200 bg-white text-stone-700 hover:bg-stone-50"
+                }`}
+              >
+                Chuyển khoản VietQR
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBillError(null);
+                  setBillMethod("CASH");
+                }}
+                className={`rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
+                  billMethod === "CASH"
+                    ? "border-amber-600 bg-amber-50 text-amber-900"
+                    : "border-stone-200 bg-white text-stone-700 hover:bg-stone-50"
+                }`}
+              >
+                Tiền mặt
+              </button>
+            </div>
+          </div>
+
+          {billMethod === "BANK_TRANSFER" && session && (
+            <VietQrCard
+              vietqr={menuData.store.vietqr}
+              amount={guestBillBreakdown.totalAmount}
+              addInfo={session.sessionCode}
+            />
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            {QUICK_BILL_NOTES.map((suggestion) => {
+              const wouldExceed =
+                appendQuickStaffNote(billNote, suggestion) === billNote &&
+                billNote.trim().length > 0;
+              return (
+                <button
+                  key={suggestion}
+                  type="button"
+                  disabled={wouldExceed}
+                  onClick={() => {
+                    setBillError(null);
+                    setBillNote((prev) => appendQuickStaffNote(prev, suggestion));
+                  }}
+                  className="rounded-full border border-stone-200 bg-stone-50 px-3 py-1 text-xs text-stone-700 hover:border-sky-300 hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  + {suggestion}
+                </button>
+              );
+            })}
+          </div>
+
+          <div>
+            <label
+              htmlFor="request-bill-note"
+              className="mb-1.5 block text-xs font-medium text-stone-700"
+            >
+              Ghi chú thanh toán (tùy chọn)
+            </label>
+            <textarea
+              id="request-bill-note"
+              rows={2}
+              maxLength={CALL_STAFF_NOTE_MAX_LENGTH}
+              value={billNote}
+              onChange={(event) => {
+                setBillError(null);
+                setBillNote(event.target.value);
+              }}
+              placeholder="Ví dụ: Mang máy POS / xuất hóa đơn VAT..."
+              className="w-full rounded-xl border border-stone-300 px-3.5 py-2 text-sm outline-none focus:border-sky-600"
+            />
+            <p className="mt-1 text-right text-[11px] text-stone-400">
+              {billNote.length}/{CALL_STAFF_NOTE_MAX_LENGTH}
+            </p>
+          </div>
+
+          {billError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-900"
+            >
+              {billError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={requestingBill}
+              onClick={() => {
+                setBillModalOpen(false);
+                setBillError(null);
+              }}
+              className="rounded-xl border border-stone-300 px-4 py-2.5 text-sm font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+            >
+              Đóng
+            </button>
+            <button
+              type="submit"
+              disabled={requestingBill || billNote.length > CALL_STAFF_NOTE_MAX_LENGTH}
+              className="rounded-xl bg-sky-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-sky-800 disabled:opacity-60"
+            >
+              {requestingBill ? "Đang gửi..." : "Gửi yêu cầu thanh toán"}
             </button>
           </div>
         </form>

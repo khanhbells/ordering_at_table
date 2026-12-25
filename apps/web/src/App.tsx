@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
-import { extractQrTokenFromPath } from "./lib/guestView.js";
+import type { StaffUserInfo } from "@ordering-at-table/shared";
+import { useCallback, useEffect, useState } from "react";
+import { parseAppRoute } from "./lib/staffView.js";
 import { GuestTablePage } from "./pages/GuestTablePage.js";
+import { StaffBoardPage } from "./pages/StaffBoardPage.js";
+import { StaffLoginPage } from "./pages/StaffLoginPage.js";
 
 const DEMO_TABLES = [
   { token: "qr-b01-demo", label: "Bàn 01 (Tầng 1)" },
@@ -12,6 +15,7 @@ const DEMO_TABLES = [
 export function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const [tokenInput, setTokenInput] = useState("");
+  const [staffUser, setStaffUser] = useState<StaffUserInfo | null>(null);
 
   useEffect(() => {
     const handlePopState = () => setPathname(window.location.pathname);
@@ -19,26 +23,67 @@ export function App() {
     return () => window.removeEventListener("popstate", handlePopState);
   }, []);
 
+  const navigateToPath = useCallback((targetPath: string) => {
+    window.history.pushState(null, "", targetPath);
+    setPathname(targetPath);
+  }, []);
+
   const navigateToTable = (qrToken: string) => {
     const trimmed = qrToken.trim();
     if (!trimmed) {
       return;
     }
-    const targetPath = `/t/${encodeURIComponent(trimmed)}`;
-    window.history.pushState(null, "", targetPath);
-    setPathname(targetPath);
+    navigateToPath(`/t/${encodeURIComponent(trimmed)}`);
   };
 
-  const qrToken = extractQrTokenFromPath(pathname);
-  if (qrToken) {
-    return <GuestTablePage qrToken={qrToken} />;
+  const route = parseAppRoute(pathname);
+
+  if (route.kind === "guest") {
+    return <GuestTablePage qrToken={route.qrToken} />;
+  }
+
+  if (route.kind === "staff_login") {
+    return (
+      <StaffLoginPage
+        onLoginSuccess={(user) => {
+          setStaffUser(user);
+          navigateToPath("/staff");
+        }}
+        onNavigateHome={() => navigateToPath("/")}
+      />
+    );
+  }
+
+  if (route.kind === "staff_board") {
+    return (
+      <StaffBoardPage
+        initialUser={staffUser}
+        onRequireLogin={() => {
+          setStaffUser(null);
+          navigateToPath("/staff/login");
+        }}
+        onNavigateHome={() => navigateToPath("/")}
+      />
+    );
   }
 
   return (
     <main className="mx-auto flex min-h-screen max-w-xl flex-col justify-center gap-5 px-6 py-12">
-      <span className="w-fit rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">
-        Ordering at Table · Guest QR
-      </span>
+      <div className="flex items-center justify-between gap-3">
+        <span className="w-fit rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">
+          Ordering at Table · Guest QR
+        </span>
+        <a
+          href="/staff"
+          onClick={(event) => {
+            event.preventDefault();
+            navigateToPath("/staff");
+          }}
+          className="rounded-xl border border-stone-200 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 transition hover:border-amber-300 hover:bg-amber-50"
+        >
+          Khu vực Bếp / Nhân viên →
+        </a>
+      </div>
       <div>
         <h1 className="text-3xl font-bold tracking-tight text-stone-900">Ordering at Table</h1>
         <p className="mt-2 text-sm leading-relaxed text-stone-600">

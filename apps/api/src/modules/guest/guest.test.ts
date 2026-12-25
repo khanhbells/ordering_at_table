@@ -8,6 +8,7 @@ import type {
   GuestOrderInfo,
   GuestServiceRequestInfo,
   OpenTableSessionResponse,
+  RequestBillResponse,
   UnavailableOrderItemDetail,
 } from "@ordering-at-table/shared";
 import { afterEach, describe, expect, it } from "vitest";
@@ -34,6 +35,12 @@ function createInMemoryGuestRepository(overrides?: {
     address: "123 Lê Lợi, Q1",
     geofenceEnabled: true,
     geofenceRadiusM: 100,
+    taxRateBps: 800,
+    vietqr: {
+      bankCode: "MB",
+      accountNo: "0901234567",
+      accountName: "BEP NHA PHO TRA",
+    },
     autoConfirmOrder: true,
     latitude: 10.776889,
     longitude: 106.700806,
@@ -253,6 +260,15 @@ function createInMemoryGuestRepository(overrides?: {
       );
     },
 
+    async findActiveBillRequest(tableSessionId: string) {
+      return (
+        serviceRequests.find(
+          (r) =>
+            r.tableSessionId === tableSessionId && r.type === "REQUEST_BILL" && r.status === "OPEN",
+        ) ?? null
+      );
+    },
+
     async getMenuByStoreId() {
       return categories;
     },
@@ -286,6 +302,54 @@ function createInMemoryGuestRepository(overrides?: {
       };
       serviceRequests.push(createdRequest);
       return { created: true, request: createdRequest };
+    },
+
+    async requestBillInTransaction(input) {
+      const previous = orderTxLock;
+      let release: () => void = () => {};
+      orderTxLock = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      try {
+        await Promise.resolve();
+        const session = sessions.find((s) => s.id === input.tableSessionId);
+        if (!session) {
+          return { ok: false, reason: "SESSION_NOT_FOUND" };
+        }
+        if (session.status !== "OPEN" && session.status !== "BILL_REQUESTED") {
+          return { ok: false, reason: "SESSION_CLOSED" };
+        }
+        if (session.status === "OPEN") {
+          session.status = "BILL_REQUESTED";
+        }
+
+        const existing = serviceRequests.find(
+          (r) =>
+            r.tableSessionId === input.tableSessionId &&
+            r.type === "REQUEST_BILL" &&
+            r.status === "OPEN",
+        );
+        if (existing) {
+          if (input.note && input.note !== existing.note) {
+            existing.note = input.note;
+          }
+          return { ok: true, created: false, session, request: existing };
+        }
+
+        const createdRequest: GuestServiceRequestInfo = {
+          id: crypto.randomUUID(),
+          tableSessionId: input.tableSessionId,
+          type: "REQUEST_BILL",
+          note: input.note,
+          status: "OPEN",
+          createdAt: new Date().toISOString(),
+        };
+        serviceRequests.push(createdRequest);
+        return { ok: true, created: true, session, request: createdRequest };
+      } finally {
+        release();
+      }
     },
 
     async findOrderableMenuItemsByIds(_storeId, menuItemIds) {
@@ -1324,5 +1388,113 @@ describe("Guest QR session, menu, and call-staff API", () => {
     expect(body.orders.map((o) => o.orderNumber)).toEqual([1, 2, 3]);
     // 80000 (Round 1) + 46000 (Round 2 active item) = 126000 (cancelled item 65000 & rejected order 130000 excluded)
     expect(body.sessionSubtotalAmount).toBe(126000);
+  });
+
+  it("SPEC-004 AC-2: returns taxRateBps, vietqr, and activeBillRequest in menu and handles concurrent request-bill idempotently", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000041";
+    const { repository } = createInMemoryGuestRepository({
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+    const app = createTestApp(repository);
+
+    const menuBefore = await app.inject({
+      method: "GET",
+      url: "/api/public/tables/qr-b01-demo/menu",
+    });
+    expect(menuBefore.statusCode).toBe(200);
+    const menuBeforeBody = menuBefore.json<GuestMenuResponse>();
+    expect(menuBeforeBody.store.taxRateBps).toBe(800);
+    expect(menuBeforeBody.store.vietqr).toEqual({
+      bankCode: "MB",
+      accountNo: "0901234567",
+      accountName: "BEP NHA PHO TRA",
+    });
+    expect(menuBeforeBody.activeBillRequest).toBeNull();
+
+    // Concurrent request-bill calls create only one OPEN REQUEST_BILL
+    const [firstRes, secondRes] = await Promise.all([
+      app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/request-bill`,
+        payload: {
+          preferredMethod: "BANK_TRANSFER",
+          note: "Xuất hóa đơn VAT",
+          latitude: 10.7769,
+          longitude: 106.7008,
+        },
+      }),
+      app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/request-bill`,
+        payload: {
+          preferredMethod: "BANK_TRANSFER",
+          note: "Xuất hóa đơn VAT",
+          latitude: 10.7769,
+          longitude: 106.7008,
+        },
+      }),
+    ]);
+
+    const statuses = [firstRes.statusCode, secondRes.statusCode].sort();
+    expect(statuses).toEqual([200, 201]);
+
+    const firstBody = firstRes.json<RequestBillResponse>();
+    const secondBody = secondRes.json<RequestBillResponse>();
+    expect(firstBody.session.status).toBe("BILL_REQUESTED");
+    expect(secondBody.session.status).toBe("BILL_REQUESTED");
+    expect(firstBody.request.id).toBe(secondBody.request.id);
+    expect(firstBody.request.type).toBe("REQUEST_BILL");
+    expect(firstBody.request.note).toBe("Chuyển khoản VietQR · Xuất hóa đơn VAT");
+
+    const menuAfter = await app.inject({
+      method: "GET",
+      url: "/api/public/tables/qr-b01-demo/menu",
+    });
+    expect(menuAfter.statusCode).toBe(200);
+    const menuAfterBody = menuAfter.json<GuestMenuResponse>();
+    expect(menuAfterBody.session?.status).toBe("BILL_REQUESTED");
+    expect(menuAfterBody.activeBillRequest?.id).toBe(firstBody.request.id);
+  });
+
+  it("SPEC-004 AC-2: enforces geofence (403), missing session (404), and closed session (409) on request-bill", async () => {
+    const openSessionId = "90000000-0000-4000-8000-000000000042";
+    const closedSessionId = "90000000-0000-4000-8000-000000000043";
+
+    const { repository: openRepo } = createInMemoryGuestRepository({
+      initialSession: { id: openSessionId, status: "OPEN" },
+    });
+    const openApp = createTestApp(openRepo);
+
+    const outOfRangeRes = await openApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${openSessionId}/request-bill`,
+      payload: {
+        latitude: 10.85,
+        longitude: 106.8,
+      },
+    });
+    expect(outOfRangeRes.statusCode).toBe(403);
+    expect(outOfRangeRes.json<GuestApiErrorResponse>().error.code).toBe("GEOFENCE_OUT_OF_RANGE");
+
+    const missingRes = await openApp.inject({
+      method: "POST",
+      url: "/api/public/sessions/99999999-9999-4999-8999-999999999999/request-bill",
+      payload: {},
+    });
+    expect(missingRes.statusCode).toBe(404);
+    expect(missingRes.json<GuestApiErrorResponse>().error.code).toBe("SESSION_NOT_FOUND");
+
+    const { repository: closedRepo } = createInMemoryGuestRepository({
+      initialSession: { id: closedSessionId, status: "CLOSED" },
+    });
+    const closedApp = createTestApp(closedRepo);
+
+    const closedRes = await closedApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${closedSessionId}/request-bill`,
+      payload: { latitude: 10.7769, longitude: 106.7008 },
+    });
+    expect(closedRes.statusCode).toBe(409);
+    expect(closedRes.json<GuestApiErrorResponse>().error.code).toBe("SESSION_CLOSED");
   });
 });

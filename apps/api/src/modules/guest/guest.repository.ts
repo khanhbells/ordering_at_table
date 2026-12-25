@@ -1,25 +1,26 @@
 import crypto from "node:crypto";
-import type {
-  GeofenceFallbackMode,
-  GuestAreaInfo,
-  GuestMenuCategory,
-  GuestMenuItem,
-  GuestModifierGroup,
-  GuestModifierOption,
-  GuestOrderInfo,
-  GuestOrderItemInfo,
-  GuestServiceRequestInfo,
-  GuestStoreInfo,
-  GuestTableInfo,
-  GuestTableSessionInfo,
-  LocationStatus,
-  ModifierSelectionType,
-  ModifierSnapshotItem,
-  OrderItemStatus,
-  OrderStatus,
-  ServiceRequestStatus,
-  ServiceRequestType,
-  TableSessionStatus,
+import {
+  type GeofenceFallbackMode,
+  type GuestAreaInfo,
+  type GuestMenuCategory,
+  type GuestMenuItem,
+  type GuestModifierGroup,
+  type GuestModifierOption,
+  type GuestOrderInfo,
+  type GuestOrderItemInfo,
+  type GuestServiceRequestInfo,
+  type GuestStoreInfo,
+  type GuestTableInfo,
+  type GuestTableSessionInfo,
+  type LocationStatus,
+  type ModifierSelectionType,
+  type ModifierSnapshotItem,
+  type OrderItemStatus,
+  type OrderStatus,
+  type ServiceRequestStatus,
+  type ServiceRequestType,
+  type TableSessionStatus,
+  buildVietQrInfo,
 } from "@ordering-at-table/shared";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { Database } from "../../db/client.js";
@@ -102,6 +103,15 @@ export type CreateOrderTransactionResult =
   | { ok: true; order: GuestOrderInfo; session: GuestSessionRecord }
   | { ok: false; reason: "SESSION_NOT_FOUND" | "SESSION_CLOSED" };
 
+export type RequestBillTransactionResult =
+  | {
+      ok: true;
+      created: boolean;
+      session: GuestSessionRecord;
+      request: GuestServiceRequestInfo;
+    }
+  | { ok: false; reason: "SESSION_NOT_FOUND" | "SESSION_CLOSED" };
+
 export interface GuestRepository {
   findTableContextByQrToken(qrToken: string): Promise<GuestTableContext | null>;
   findActiveSessionByTableId(tableId: string): Promise<GuestSessionRecord | null>;
@@ -111,6 +121,7 @@ export interface GuestRepository {
     tableCode: string;
   }): Promise<{ created: boolean; session: GuestSessionRecord }>;
   findActiveCallStaffRequest(tableSessionId: string): Promise<GuestServiceRequestInfo | null>;
+  findActiveBillRequest(tableSessionId: string): Promise<GuestServiceRequestInfo | null>;
   getMenuByStoreId(storeId: string): Promise<GuestMenuCategory[]>;
   findSessionContextById(sessionId: string): Promise<GuestSessionContext | null>;
   createOrGetOpenCallStaffRequest(input: {
@@ -118,6 +129,11 @@ export interface GuestRepository {
     tableSessionId: string;
     note: string | null;
   }): Promise<{ created: boolean; request: GuestServiceRequestInfo }>;
+  requestBillInTransaction(input: {
+    storeId: string;
+    tableSessionId: string;
+    note: string | null;
+  }): Promise<RequestBillTransactionResult>;
   findOrderableMenuItemsByIds(
     storeId: string,
     menuItemIds: string[],
@@ -157,6 +173,12 @@ function toStoreGeofenceConfig(row: typeof stores.$inferSelect): StoreGeofenceCo
     address: row.address,
     geofenceEnabled: row.geofenceEnabled,
     geofenceRadiusM: row.geofenceRadiusM,
+    taxRateBps: row.taxRateBps,
+    vietqr: buildVietQrInfo({
+      bankCode: row.vietqrBankCode,
+      accountNo: row.vietqrAccountNo,
+      accountName: row.vietqrAccountName,
+    }),
     autoConfirmOrder: row.autoConfirmOrder,
     latitude: row.latitude !== null ? Number(row.latitude) : null,
     longitude: row.longitude !== null ? Number(row.longitude) : null,
@@ -327,6 +349,24 @@ export function createPgGuestRepository(db: Database): GuestRepository {
     return row ? toServiceRequestInfo(row) : null;
   };
 
+  const findActiveBillRequest = async (
+    tableSessionId: string,
+  ): Promise<GuestServiceRequestInfo | null> => {
+    const [row] = await db
+      .select()
+      .from(serviceRequests)
+      .where(
+        and(
+          eq(serviceRequests.tableSessionId, tableSessionId),
+          eq(serviceRequests.type, "REQUEST_BILL"),
+          eq(serviceRequests.status, "OPEN"),
+        ),
+      )
+      .limit(1);
+
+    return row ? toServiceRequestInfo(row) : null;
+  };
+
   return {
     async findTableContextByQrToken(qrToken) {
       const [row] = await db
@@ -405,6 +445,8 @@ export function createPgGuestRepository(db: Database): GuestRepository {
     },
 
     findActiveCallStaffRequest,
+
+    findActiveBillRequest,
 
     async getMenuByStoreId(storeId) {
       const categoryRows = await db
@@ -514,6 +556,102 @@ export function createPgGuestRepository(db: Database): GuestRepository {
         }
         throw error;
       }
+    },
+
+    async requestBillInTransaction(input) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          return await db.transaction(async (tx) => {
+            const [lockedSession] = await tx
+              .select()
+              .from(tableSessions)
+              .where(eq(tableSessions.id, input.tableSessionId))
+              .for("update");
+
+            if (!lockedSession) {
+              return { ok: false as const, reason: "SESSION_NOT_FOUND" as const };
+            }
+
+            if (lockedSession.status !== "OPEN" && lockedSession.status !== "BILL_REQUESTED") {
+              return { ok: false as const, reason: "SESSION_CLOSED" as const };
+            }
+
+            let activeSessionRow = lockedSession;
+            if (lockedSession.status === "OPEN") {
+              const [updatedSession] = await tx
+                .update(tableSessions)
+                .set({ status: "BILL_REQUESTED" })
+                .where(eq(tableSessions.id, lockedSession.id))
+                .returning();
+              if (updatedSession) {
+                activeSessionRow = updatedSession;
+              }
+            }
+
+            const [existing] = await tx
+              .select()
+              .from(serviceRequests)
+              .where(
+                and(
+                  eq(serviceRequests.tableSessionId, input.tableSessionId),
+                  eq(serviceRequests.type, "REQUEST_BILL"),
+                  eq(serviceRequests.status, "OPEN"),
+                ),
+              )
+              .limit(1);
+
+            if (existing) {
+              let currentRequest = existing;
+              if (input.note && input.note !== existing.note) {
+                const [updatedRequest] = await tx
+                  .update(serviceRequests)
+                  .set({ note: input.note })
+                  .where(eq(serviceRequests.id, existing.id))
+                  .returning();
+                if (updatedRequest) {
+                  currentRequest = updatedRequest;
+                }
+              }
+              return {
+                ok: true as const,
+                created: false,
+                session: toSessionRecord(activeSessionRow),
+                request: toServiceRequestInfo(currentRequest),
+              };
+            }
+
+            const [inserted] = await tx
+              .insert(serviceRequests)
+              .values({
+                storeId: input.storeId,
+                tableSessionId: input.tableSessionId,
+                type: "REQUEST_BILL",
+                note: input.note,
+                status: "OPEN",
+              })
+              .returning();
+
+            if (!inserted) {
+              throw new Error("Failed to insert REQUEST_BILL service request");
+            }
+
+            return {
+              ok: true as const,
+              created: true,
+              session: toSessionRecord(activeSessionRow),
+              request: toServiceRequestInfo(inserted),
+            };
+          });
+        } catch (error) {
+          const pgError = getPgError(error);
+          if (pgError?.code === "23505" && attempt === 0) {
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      throw new Error("Failed to create or retrieve open REQUEST_BILL request");
     },
 
     async findOrderableMenuItemsByIds(storeId, menuItemIds) {

@@ -1,3 +1,6 @@
+import { sql } from "drizzle-orm";
+import { hashPassword } from "../lib/cryptoAuth.js";
+import { loadLocalEnvFile } from "../lib/serverEnv.js";
 import { createDatabaseClient } from "./client.js";
 import {
   areas,
@@ -8,6 +11,7 @@ import {
   modifierOptions,
   stores,
   tables,
+  users,
 } from "./schema.js";
 
 const SEED_IDS = {
@@ -42,9 +46,12 @@ const SEED_IDS = {
   optCheese: "70000000-0000-4000-8000-000000000008",
   optBowlRegular: "70000000-0000-4000-8000-000000000009",
   optBowlSpecial: "70000000-0000-4000-8000-000000000010",
+  userAdmin: "80000000-0000-4000-8000-000000000001",
+  userStaff: "80000000-0000-4000-8000-000000000002",
 } as const;
 
 export async function runSeed(): Promise<void> {
+  loadLocalEnvFile();
   const { db, pool } = createDatabaseClient();
 
   try {
@@ -63,8 +70,18 @@ export async function runSeed(): Promise<void> {
         geofenceRadiusM: 100,
         geofenceFallbackMode: "REQUIRE_STAFF_CONFIRM",
         taxRateBps: 800,
+        vietqrBankCode: "MB",
+        vietqrAccountNo: "0901234567",
+        vietqrAccountName: "BEP NHA PHO TRA",
       })
-      .onConflictDoNothing({ target: stores.id });
+      .onConflictDoUpdate({
+        target: stores.id,
+        set: {
+          vietqrBankCode: sql`COALESCE(${stores.vietqrBankCode}, 'MB')`,
+          vietqrAccountNo: sql`COALESCE(${stores.vietqrAccountNo}, '0901234567')`,
+          vietqrAccountName: sql`COALESCE(${stores.vietqrAccountName}, 'BEP NHA PHO TRA')`,
+        },
+      });
 
     await db
       .insert(areas)
@@ -374,8 +391,47 @@ export async function runSeed(): Promise<void> {
       ])
       .onConflictDoNothing();
 
+    const isProduction = process.env.NODE_ENV === "production";
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD || (isProduction ? "" : "AdminDev123!");
+    const staffPassword = process.env.SEED_STAFF_PASSWORD || (isProduction ? "" : "StaffDev123!");
+
+    if (!adminPassword || !staffPassword) {
+      throw new Error(
+        "SEED_ADMIN_PASSWORD and SEED_STAFF_PASSWORD are required when NODE_ENV=production.",
+      );
+    }
+
+    const [adminPasswordHash, staffPasswordHash] = await Promise.all([
+      hashPassword(adminPassword),
+      hashPassword(staffPassword),
+    ]);
+
+    await db
+      .insert(users)
+      .values([
+        {
+          id: SEED_IDS.userAdmin,
+          storeId: SEED_IDS.store,
+          email: "admin@bepnha.local",
+          passwordHash: adminPasswordHash,
+          fullName: "Chủ quán Bếp Nhà",
+          role: "ADMIN",
+          isActive: true,
+        },
+        {
+          id: SEED_IDS.userStaff,
+          storeId: SEED_IDS.store,
+          email: "staff@bepnha.local",
+          passwordHash: staffPasswordHash,
+          fullName: "Nhân viên Bếp/Quầy",
+          role: "STAFF",
+          isActive: true,
+        },
+      ])
+      .onConflictDoNothing();
+
     console.info(
-      "Seed completed. Demo QR URLs: /t/qr-b01-demo, /t/qr-b02-demo, /t/qr-b03-demo, /t/qr-sv01-demo",
+      "Seed completed. Demo QR URLs: /t/qr-b01-demo, /t/qr-b02-demo, /t/qr-b03-demo, /t/qr-sv01-demo. Staff accounts: admin@bepnha.local, staff@bepnha.local",
     );
   } finally {
     await pool.end();

@@ -13,6 +13,9 @@ import {
   type OpenTableSessionBody,
   type OpenTableSessionResponse,
   type OrderStatus,
+  type PaymentMethod,
+  type RequestBillBody,
+  type RequestBillResponse,
   type UnavailableOrderItemDetail,
   calculateSessionSubtotalAmount,
   evaluateGeofence,
@@ -52,6 +55,8 @@ function toPublicStore(store: StoreGeofenceConfig): GuestStoreInfo {
     address: store.address,
     geofenceEnabled: store.geofenceEnabled,
     geofenceRadiusM: store.geofenceRadiusM,
+    taxRateBps: store.taxRateBps,
+    vietqr: store.vietqr,
   };
 }
 
@@ -77,6 +82,23 @@ function toPublicSession(session: GuestSessionRecord): GuestTableSessionInfo {
 function normalizeOptionalText(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+function buildRequestBillNote(
+  preferredMethod: PaymentMethod | undefined,
+  note: string | undefined,
+): string | null {
+  const methodLabel =
+    preferredMethod === "BANK_TRANSFER"
+      ? "Chuyển khoản VietQR"
+      : preferredMethod === "CASH"
+        ? "Tiền mặt"
+        : null;
+  const cleanNote = normalizeOptionalText(note);
+  if (methodLabel && cleanNote) {
+    return `${methodLabel} · ${cleanNote}`;
+  }
+  return methodLabel ?? cleanNote;
 }
 
 function appendUniqueUnavailableItem(
@@ -208,12 +230,13 @@ export function createGuestService(repository: GuestRepository) {
         repository.getMenuByStoreId(context.store.id),
       ]);
 
-      const [activeCallStaffRequest, orders] = session
+      const [activeCallStaffRequest, activeBillRequest, orders] = session
         ? await Promise.all([
             repository.findActiveCallStaffRequest(session.id),
+            repository.findActiveBillRequest(session.id),
             repository.listOrdersBySessionId(session.id),
           ])
-        : [null, []];
+        : [null, null, []];
 
       const sessionSubtotalAmount = calculateSessionSubtotalAmount(orders);
 
@@ -223,6 +246,7 @@ export function createGuestService(repository: GuestRepository) {
         table: toPublicTable(context.table),
         session: session ? toPublicSession(session) : null,
         activeCallStaffRequest,
+        activeBillRequest,
         categories,
         orders,
         sessionSubtotalAmount,
@@ -259,6 +283,52 @@ export function createGuestService(repository: GuestRepository) {
         created,
         alreadyOpen: !created,
         request,
+        geofence,
+      };
+    },
+
+    async requestBill(sessionId: string, input: RequestBillBody): Promise<RequestBillResponse> {
+      const context = await repository.findSessionContextById(sessionId);
+      if (!context) {
+        throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
+      }
+
+      if (!context.table.isActive) {
+        throw new GuestAppError(404, "TABLE_NOT_FOUND", "Bàn hiện đang tạm ngưng phục vụ.");
+      }
+
+      if (context.session.status !== "OPEN" && context.session.status !== "BILL_REQUESTED") {
+        throw new GuestAppError(
+          409,
+          "SESSION_CLOSED",
+          "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
+        );
+      }
+
+      const geofence = checkGeofenceOrThrow(context.store, input, context.session.sessionPin);
+
+      const txResult = await repository.requestBillInTransaction({
+        storeId: context.store.id,
+        tableSessionId: context.session.id,
+        note: buildRequestBillNote(input.preferredMethod, input.note),
+      });
+
+      if (!txResult.ok) {
+        if (txResult.reason === "SESSION_NOT_FOUND") {
+          throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
+        }
+        throw new GuestAppError(
+          409,
+          "SESSION_CLOSED",
+          "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
+        );
+      }
+
+      return {
+        created: txResult.created,
+        alreadyOpen: !txResult.created,
+        session: toPublicSession(txResult.session),
+        request: txResult.request,
         geofence,
       };
     },

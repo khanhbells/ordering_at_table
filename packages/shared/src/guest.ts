@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { VietQrConfig } from "./billing.js";
 import {
   type LocationStatus,
   type ModifierSelectionType,
@@ -12,6 +13,7 @@ import {
   modifierSelectionTypeSchema,
   orderItemStatusSchema,
   orderStatusSchema,
+  paymentMethodSchema,
   serviceRequestStatusSchema,
   serviceRequestTypeSchema,
   tableSessionStatusSchema,
@@ -84,6 +86,15 @@ export const callStaffBodySchema = optionalGeoFieldsSchema
 
 export type CallStaffBody = z.infer<typeof callStaffBodySchema>;
 
+export const requestBillBodySchema = optionalGeoFieldsSchema
+  .extend({
+    preferredMethod: paymentMethodSchema.optional(),
+    note: z.string().max(CALL_STAFF_NOTE_MAX_LENGTH).optional(),
+  })
+  .superRefine(validatePairedCoordinates);
+
+export type RequestBillBody = z.infer<typeof requestBillBodySchema>;
+
 export const createGuestOrderItemSchema = z.object({
   menuItemId: z.string().uuid(),
   modifierOptionIds: z.array(z.string().uuid()).max(100).default([]),
@@ -121,6 +132,8 @@ export interface GuestStoreInfo {
   address: string | null;
   geofenceEnabled: boolean;
   geofenceRadiusM: number;
+  taxRateBps: number;
+  vietqr: VietQrConfig | null;
 }
 
 export interface GuestAreaInfo {
@@ -247,6 +260,7 @@ export interface GuestMenuResponse {
   table: GuestTableInfo;
   session: GuestTableSessionInfo | null;
   activeCallStaffRequest: GuestServiceRequestInfo | null;
+  activeBillRequest: GuestServiceRequestInfo | null;
   categories: GuestMenuCategory[];
   orders: GuestOrderInfo[];
   sessionSubtotalAmount: number;
@@ -261,6 +275,14 @@ export interface CreateGuestOrderResponse {
 export interface CallStaffResponse {
   created: boolean;
   alreadyOpen: boolean;
+  request: GuestServiceRequestInfo;
+  geofence: GuestGeofenceResult;
+}
+
+export interface RequestBillResponse {
+  created: boolean;
+  alreadyOpen: boolean;
+  session: GuestTableSessionInfo;
   request: GuestServiceRequestInfo;
   geofence: GuestGeofenceResult;
 }

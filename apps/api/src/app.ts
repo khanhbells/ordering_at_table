@@ -1,11 +1,17 @@
 import { DEFAULT_GEOFENCE_RADIUS_M } from "@ordering-at-table/shared";
 import Fastify, { type FastifyInstance } from "fastify";
+import { TEST_JWT_SECRET_FALLBACK } from "./lib/serverEnv.js";
 import type { GuestRepository } from "./modules/guest/guest.repository.js";
 import { registerGuestRoutes } from "./modules/guest/guest.routes.js";
 import { createGuestService } from "./modules/guest/guest.service.js";
+import type { StaffRepository } from "./modules/staff/staff.repository.js";
+import { registerStaffRoutes } from "./modules/staff/staff.routes.js";
+import { createStaffService } from "./modules/staff/staff.service.js";
 
 export interface BuildAppOptions {
   guestRepository?: GuestRepository;
+  staffRepository?: StaffRepository;
+  jwtSecret?: string;
   corsOrigin?: string;
 }
 
@@ -47,6 +53,22 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   if (options.guestRepository) {
     const guestService = createGuestService(options.guestRepository);
     registerGuestRoutes(app, guestService);
+  }
+
+  if (options.staffRepository) {
+    const resolvedSecret =
+      options.jwtSecret ??
+      process.env.JWT_SECRET ??
+      (process.env.NODE_ENV === "test" ? TEST_JWT_SECRET_FALLBACK : undefined);
+
+    if (!resolvedSecret || resolvedSecret.length < 32) {
+      throw new Error("JWT_SECRET must be provided and at least 32 characters long.");
+    }
+
+    const staffService = createStaffService(options.staffRepository, {
+      jwtSecret: resolvedSecret,
+    });
+    registerStaffRoutes(app, staffService);
   }
 
   return app;

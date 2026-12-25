@@ -367,6 +367,10 @@ export const serviceRequests = pgTable(
     uniqueIndex("ux_service_requests_one_open_call_staff")
       .on(table.tableSessionId)
       .where(sql`${table.type} = 'CALL_STAFF' AND ${table.status} = 'OPEN'`),
+    // Chống race condition: mỗi phiên bàn chỉ có tối đa 1 yêu cầu REQUEST_BILL đang OPEN
+    uniqueIndex("ux_service_requests_one_open_request_bill")
+      .on(table.tableSessionId)
+      .where(sql`${table.type} = 'REQUEST_BILL' AND ${table.status} = 'OPEN'`),
     index("ix_service_requests_store_open").on(table.storeId, table.status, table.createdAt),
   ],
 );
@@ -400,6 +404,10 @@ export const payments = pgTable(
     check("ck_payments_total_amount", sql`${table.totalAmount} >= 0`),
     check("ck_payments_method", sql`${table.method} IN ('CASH', 'BANK_TRANSFER')`),
     check("ck_payments_status", sql`${table.status} IN ('PENDING', 'PAID', 'REFUNDED')`),
+    // Chống thanh toán trùng: mỗi phiên bàn chỉ có tối đa 1 bản ghi PAID
+    uniqueIndex("ux_payments_one_paid_per_session")
+      .on(table.tableSessionId)
+      .where(sql`${table.status} = 'PAID'`),
     index("ix_payments_session").on(table.tableSessionId),
   ],
 );
