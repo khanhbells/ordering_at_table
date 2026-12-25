@@ -1,8 +1,6 @@
 import {
-  CANCEL_REASON_MAX_LENGTH,
   type OrderItemStatus,
   type OrderStatus,
-  PAYMENT_REFERENCE_MAX_LENGTH,
   type PaymentMethod,
   STAFF_POLL_INTERVAL_MS,
   type StaffBoardResponse,
@@ -10,54 +8,45 @@ import {
   type StaffOrderAction,
   type StaffOrderInfo,
   type StaffOrderItemInfo,
-  type StaffSessionBillResponse,
   type StaffUserInfo,
-  calculateBillBreakdown,
   getAllowedOrderActions,
   getAllowedOrderItemTargets,
 } from "@ordering-at-table/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ModalDialog } from "../components/ModalDialog.js";
-import { VietQrCard } from "../components/VietQrCard.js";
+import { StaffCancelOrderModal } from "../components/staff/StaffCancelOrderModal.js";
+import { StaffCancelSessionModal } from "../components/staff/StaffCancelSessionModal.js";
+import {
+  type CheckoutModalRequest,
+  StaffCheckoutBillModal,
+} from "../components/staff/StaffCheckoutBillModal.js";
+import { StaffTransferTableModal } from "../components/staff/StaffTransferTableModal.js";
 import { formatVnd } from "../lib/currency.js";
 import { formatRequestTime } from "../lib/guestView.js";
 import {
   StaffApiClientError,
-  cancelStaffSession,
-  checkoutStaffSession,
   clearStoredStaffToken,
   fetchStaffBoard,
   fetchStaffMe,
   fetchStaffMenuAvailability,
-  fetchStaffSessionBill,
   getStoredStaffToken,
   resolveStaffServiceRequest,
   toggleStaffMenuItemAvailability,
   toggleStaffModifierOptionAvailability,
-  transferStaffSessionTable,
   updateStaffOrderItemStatus,
   updateStaffOrderStatus,
 } from "../lib/staffApi.js";
 import {
-  QUICK_CANCEL_REASON_CHIPS,
-  QUICK_SESSION_CANCEL_CHIPS,
   type StaffAlertSnapshot,
   type StaffCancelModalTarget,
-  appendQuickCancelReason,
   buildStaffAlertSnapshot,
-  findStaffOrderById,
-  findStaffOrderItemById,
-  findStaffTableBySessionId,
   getServiceRequestTypeLabel,
   getStaffLocationNotice,
   getStaffOrderBadge,
   getStaffOrderItemBadge,
   getStaffTableSessionBadge,
-  getTransferTargetTables,
   groupTablesByArea,
   hasNewStaffAlert,
   isStaffSessionActionable,
-  parseDiscountInput,
   playStaffNotificationBeep,
 } from "../lib/staffView.js";
 
@@ -159,34 +148,13 @@ export function StaffBoardPage({
   const [boardNotice, setBoardNotice] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
-  // Modal state stores IDs only (G2) with inline modal error state (G1)
+  // Modal triggers store IDs only (G2); form state & inline error (G1) live in each modal component
   const [cancelModalTarget, setCancelModalTarget] = useState<StaffCancelModalTarget | null>(null);
-  const [cancelReason, setCancelReason] = useState("");
-  const [modalError, setModalError] = useState<string | null>(null);
-  const [modalSubmitting, setModalSubmitting] = useState(false);
-
-  // Checkout / Bill modal state
-  const [checkoutSessionId, setCheckoutSessionId] = useState<string | null>(null);
-  const [billData, setBillData] = useState<StaffSessionBillResponse | null>(null);
-  const [billLoading, setBillLoading] = useState(false);
-  const [billError, setBillError] = useState<string | null>(null);
-  const [checkoutMethod, setCheckoutMethod] = useState<PaymentMethod>("CASH");
-  const [discountInput, setDiscountInput] = useState("");
-  const [referenceCodeInput, setReferenceCodeInput] = useState("");
-  const [confirmUnservedCheckout, setConfirmUnservedCheckout] = useState(false);
-  const [checkoutSubmitting, setCheckoutSubmitting] = useState(false);
-
-  // Transfer table modal state (stores sessionId only per G2)
+  const [checkoutModalRequest, setCheckoutModalRequest] = useState<CheckoutModalRequest | null>(
+    null,
+  );
   const [transferSessionId, setTransferSessionId] = useState<string | null>(null);
-  const [targetTableId, setTargetTableId] = useState("");
-  const [transferError, setTransferError] = useState<string | null>(null);
-  const [transferSubmitting, setTransferSubmitting] = useState(false);
-
-  // Cancel session modal state (stores sessionId only per G2)
   const [cancelSessionId, setCancelSessionId] = useState<string | null>(null);
-  const [cancelSessionReason, setCancelSessionReason] = useState("");
-  const [cancelSessionError, setCancelSessionError] = useState<string | null>(null);
-  const [cancelSessionSubmitting, setCancelSessionSubmitting] = useState(false);
 
   const alertSnapshotRef = useRef<StaffAlertSnapshot | null>(null);
   const soundEnabledRef = useRef(soundEnabled);
@@ -320,63 +288,51 @@ export function StaffBoardPage({
     }
   }, [activeTab, loadMenuAvailability, menuAvailability]);
 
-  // Look up latest order/item snapshot from boardData by ID (G2)
-  const modalContext = useMemo(() => {
-    if (!cancelModalTarget || !boardData) {
-      return null;
-    }
-    if (cancelModalTarget.kind === "order") {
-      const order = findStaffOrderById(boardData.orders, cancelModalTarget.orderId);
-      if (!order || !isStaffSessionActionable(order.sessionStatus)) {
-        return { kind: "stale" as const };
-      }
-      const allowed = getAllowedOrderActions(
-        order.status,
-        order.items.map((item) => item.status),
-      );
-      if (!allowed.includes(cancelModalTarget.mode)) {
-        return { kind: "stale" as const };
-      }
-      return {
-        kind: "order" as const,
-        mode: cancelModalTarget.mode,
-        order,
-      };
-    }
-    const match = findStaffOrderItemById(boardData.orders, cancelModalTarget.itemId);
-    if (!match || !isStaffSessionActionable(match.order.sessionStatus)) {
-      return { kind: "stale" as const };
-    }
-    const allowedTargets = getAllowedOrderItemTargets(match.order.status, match.item.status);
-    if (!allowedTargets.includes("CANCELLED")) {
-      return { kind: "stale" as const };
-    }
-    return {
-      kind: "item" as const,
-      order: match.order,
-      item: match.item,
-    };
-  }, [boardData, cancelModalTarget]);
+  const closeCancelModal = useCallback(() => setCancelModalTarget(null), []);
+  const closeCheckoutModal = useCallback(() => setCheckoutModalRequest(null), []);
+  const closeTransferModal = useCallback(() => setTransferSessionId(null), []);
+  const closeCancelSessionModal = useCallback(() => setCancelSessionId(null), []);
+  const triggerBoardRefresh = useCallback(() => {
+    void loadBoard();
+  }, [loadBoard]);
+  const handleSessionModalSuccess = useCallback(
+    async (notice: string) => {
+      setBoardNotice(notice);
+      await loadBoard();
+    },
+    [loadBoard],
+  );
 
   const openOrderCancelModal = (order: StaffOrderInfo, mode: "REJECT" | "CANCEL") => {
     setCancelModalTarget({ kind: "order", orderId: order.id, mode });
-    setCancelReason("");
-    setModalError(null);
   };
 
   const openItemCancelModal = (order: StaffOrderInfo, item: StaffOrderItemInfo) => {
     setCancelModalTarget({ kind: "item", orderId: order.id, itemId: item.id });
-    setCancelReason("");
-    setModalError(null);
   };
 
-  const closeCancelModal = () => {
-    if (modalSubmitting) {
+  const openCheckoutModal = (sessionId: string, preferredMethod: PaymentMethod = "CASH") => {
+    if (!sessionId) {
       return;
     }
-    setCancelModalTarget(null);
-    setCancelReason("");
-    setModalError(null);
+    setBoardNotice(null);
+    setCheckoutModalRequest({ sessionId, preferredMethod });
+  };
+
+  const openTransferModal = (sessionId: string) => {
+    if (!sessionId) {
+      return;
+    }
+    setBoardNotice(null);
+    setTransferSessionId(sessionId);
+  };
+
+  const openCancelSessionModal = (sessionId: string) => {
+    if (!sessionId) {
+      return;
+    }
+    setBoardNotice(null);
+    setCancelSessionId(sessionId);
   };
 
   const handleOrderDirectAction = async (order: StaffOrderInfo, action: StaffOrderAction) => {
@@ -448,64 +404,6 @@ export function StaffBoardPage({
       }
     } finally {
       setBusyKey(null);
-    }
-  };
-
-  const handleSubmitCancelModal = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!token) {
-      handleUnauthorized();
-      return;
-    }
-    if (!cancelModalTarget || !modalContext || modalContext.kind === "stale") {
-      setModalError("Đơn hoặc món đã thay đổi trạng thái. Vui lòng đóng và tải lại.");
-      return;
-    }
-
-    const trimmedReason = cancelReason.trim();
-    if (trimmedReason.length === 0) {
-      setModalError("Vui lòng nhập lý do hủy/từ chối.");
-      return;
-    }
-    if (trimmedReason.length > CANCEL_REASON_MAX_LENGTH) {
-      setModalError(`Lý do tối đa ${CANCEL_REASON_MAX_LENGTH} ký tự.`);
-      return;
-    }
-
-    setModalSubmitting(true);
-    setModalError(null);
-    try {
-      if (modalContext.kind === "order") {
-        await updateStaffOrderStatus(token, modalContext.order.id, {
-          action: modalContext.mode,
-          cancelReason: trimmedReason,
-          expectedStatus: modalContext.order.status,
-        });
-      } else {
-        await updateStaffOrderItemStatus(token, modalContext.item.id, {
-          status: "CANCELLED",
-          cancelReason: trimmedReason,
-          expectedStatus: modalContext.item.status,
-        });
-      }
-      setCancelModalTarget(null);
-      setCancelReason("");
-      await loadBoard();
-    } catch (error) {
-      if (error instanceof StaffApiClientError) {
-        if (error.status === 401) {
-          setCancelModalTarget(null);
-          handleUnauthorized();
-          return;
-        }
-        // Display error inline inside modal (G1)
-        setModalError(error.message);
-        void loadBoard();
-      } else {
-        setModalError("Không thể gửi yêu cầu. Vui lòng thử lại.");
-      }
-    } finally {
-      setModalSubmitting(false);
     }
   };
 
@@ -632,271 +530,6 @@ export function StaffBoardPage({
     () => groupTablesByArea(boardData?.tables ?? []),
     [boardData?.tables],
   );
-
-  const transferSourceTable = useMemo(
-    () => findStaffTableBySessionId(boardData?.tables ?? [], transferSessionId),
-    [boardData?.tables, transferSessionId],
-  );
-
-  const transferTargetTables = useMemo(
-    () =>
-      transferSourceTable
-        ? getTransferTargetTables(boardData?.tables ?? [], transferSourceTable.id)
-        : [],
-    [boardData?.tables, transferSourceTable],
-  );
-
-  const cancelSessionTable = useMemo(
-    () => findStaffTableBySessionId(boardData?.tables ?? [], cancelSessionId),
-    [boardData?.tables, cancelSessionId],
-  );
-
-  const discountParse = useMemo(
-    () => parseDiscountInput(discountInput, billData?.subtotalAmount ?? 0),
-    [discountInput, billData?.subtotalAmount],
-  );
-
-  const liveCheckoutBreakdown = useMemo(
-    () =>
-      calculateBillBreakdown({
-        subtotalAmount: billData?.subtotalAmount ?? 0,
-        discountAmount: discountParse.valid ? discountParse.amount : 0,
-        taxRateBps: billData?.taxRateBps ?? 0,
-      }),
-    [billData?.subtotalAmount, billData?.taxRateBps, discountParse],
-  );
-
-  const openCheckoutModal = async (sessionId: string, preferredMethod: PaymentMethod = "CASH") => {
-    if (!token) {
-      handleUnauthorized();
-      return;
-    }
-    setCheckoutSessionId(sessionId);
-    setBillData(null);
-    setBillError(null);
-    setBillLoading(true);
-    setCheckoutMethod(preferredMethod);
-    setDiscountInput("");
-    setReferenceCodeInput("");
-    setConfirmUnservedCheckout(false);
-    setBoardNotice(null);
-
-    try {
-      const data = await fetchStaffSessionBill(token, sessionId);
-      setBillData(data);
-      const hasBankRequest = data.openServiceRequests.some(
-        (req) => req.type === "REQUEST_BILL" && req.note?.includes("Chuyển khoản"),
-      );
-      if (hasBankRequest && data.vietqr) {
-        setCheckoutMethod("BANK_TRANSFER");
-      }
-    } catch (error) {
-      if (error instanceof StaffApiClientError) {
-        if (error.status === 401) {
-          setCheckoutSessionId(null);
-          handleUnauthorized();
-          return;
-        }
-        setBillError(error.message);
-      } else {
-        setBillError("Không thể tải chi tiết hóa đơn. Vui lòng thử lại.");
-      }
-    } finally {
-      setBillLoading(false);
-    }
-  };
-
-  const closeCheckoutModal = () => {
-    if (checkoutSubmitting) {
-      return;
-    }
-    setCheckoutSessionId(null);
-    setBillData(null);
-    setBillError(null);
-  };
-
-  const handleSubmitCheckout = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!token) {
-      handleUnauthorized();
-      return;
-    }
-    if (!billData || !checkoutSessionId) {
-      setBillError("Không có dữ liệu hóa đơn để thanh toán.");
-      return;
-    }
-    if (billData.hasPendingOrders) {
-      setBillError(
-        "Còn đơn hàng đang chờ duyệt. Vui lòng duyệt hoặc từ chối hết trước khi thu tiền.",
-      );
-      return;
-    }
-    if (!discountParse.valid) {
-      setBillError(discountParse.message);
-      return;
-    }
-    if (billData.unservedActiveItemsCount > 0 && !confirmUnservedCheckout) {
-      setBillError(
-        `Vui lòng tích xác nhận vẫn thu tiền khi còn ${billData.unservedActiveItemsCount} món chưa phục vụ.`,
-      );
-      return;
-    }
-
-    setCheckoutSubmitting(true);
-    setBillError(null);
-    try {
-      const result = await checkoutStaffSession(token, checkoutSessionId, {
-        method: checkoutMethod,
-        discountAmount: discountParse.amount,
-        referenceCode: referenceCodeInput.trim() || null,
-      });
-      setCheckoutSessionId(null);
-      setBillData(null);
-      setBoardNotice(
-        `Đã thu ${formatVnd(result.payment.totalAmount)} (${result.payment.method === "BANK_TRANSFER" ? "VietQR" : "Tiền mặt"}) và đóng phiên ${result.session.sessionCode}.`,
-      );
-      await loadBoard();
-    } catch (error) {
-      if (error instanceof StaffApiClientError) {
-        if (error.status === 401) {
-          setCheckoutSessionId(null);
-          handleUnauthorized();
-          return;
-        }
-        setBillError(error.message);
-        void loadBoard();
-      } else {
-        setBillError("Không thể ghi nhận thanh toán. Vui lòng thử lại.");
-      }
-    } finally {
-      setCheckoutSubmitting(false);
-    }
-  };
-
-  const openTransferModal = (sessionId: string) => {
-    const source = findStaffTableBySessionId(boardData?.tables ?? [], sessionId);
-    const candidates = source ? getTransferTargetTables(boardData?.tables ?? [], source.id) : [];
-    setTransferSessionId(sessionId);
-    setTargetTableId(candidates[0]?.id ?? "");
-    setTransferError(null);
-    setBoardNotice(null);
-  };
-
-  const closeTransferModal = () => {
-    if (transferSubmitting) {
-      return;
-    }
-    setTransferSessionId(null);
-    setTargetTableId("");
-    setTransferError(null);
-  };
-
-  const handleSubmitTransfer = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!token) {
-      handleUnauthorized();
-      return;
-    }
-    if (!transferSessionId || !transferSourceTable) {
-      setTransferError("Phiên bàn vừa đóng hoặc không còn hoạt động.");
-      return;
-    }
-    if (!targetTableId) {
-      setTransferError("Vui lòng chọn bàn đích còn trống.");
-      return;
-    }
-
-    setTransferSubmitting(true);
-    setTransferError(null);
-    try {
-      const result = await transferStaffSessionTable(token, transferSessionId, { targetTableId });
-      setTransferSessionId(null);
-      setTargetTableId("");
-      setBoardNotice(
-        `Đã chuyển phiên ${result.session.sessionCode} từ ${transferSourceTable.name} sang ${result.toTable.name}.`,
-      );
-      await loadBoard();
-    } catch (error) {
-      if (error instanceof StaffApiClientError) {
-        if (error.status === 401) {
-          setTransferSessionId(null);
-          handleUnauthorized();
-          return;
-        }
-        setTransferError(error.message);
-        void loadBoard();
-      } else {
-        setTransferError("Không thể chuyển bàn. Vui lòng thử lại.");
-      }
-    } finally {
-      setTransferSubmitting(false);
-    }
-  };
-
-  const openCancelSessionModal = (sessionId: string) => {
-    setCancelSessionId(sessionId);
-    setCancelSessionReason("");
-    setCancelSessionError(null);
-    setBoardNotice(null);
-  };
-
-  const closeCancelSessionModal = () => {
-    if (cancelSessionSubmitting) {
-      return;
-    }
-    setCancelSessionId(null);
-    setCancelSessionReason("");
-    setCancelSessionError(null);
-  };
-
-  const handleSubmitCancelSession = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!token) {
-      handleUnauthorized();
-      return;
-    }
-    if (!cancelSessionId || !cancelSessionTable) {
-      setCancelSessionError("Phiên bàn vừa đóng hoặc không còn hoạt động.");
-      return;
-    }
-    const trimmedReason = cancelSessionReason.trim();
-    if (trimmedReason.length === 0) {
-      setCancelSessionError("Vui lòng nhập lý do hủy phiên bàn.");
-      return;
-    }
-    if (trimmedReason.length > CANCEL_REASON_MAX_LENGTH) {
-      setCancelSessionError(`Lý do tối đa ${CANCEL_REASON_MAX_LENGTH} ký tự.`);
-      return;
-    }
-
-    setCancelSessionSubmitting(true);
-    setCancelSessionError(null);
-    try {
-      const result = await cancelStaffSession(token, cancelSessionId, {
-        cancelReason: trimmedReason,
-      });
-      setCancelSessionId(null);
-      setCancelSessionReason("");
-      setBoardNotice(
-        `Đã hủy phiên ${result.session.sessionCode} (${cancelSessionTable.name}) và giải phóng bàn.`,
-      );
-      await loadBoard();
-    } catch (error) {
-      if (error instanceof StaffApiClientError) {
-        if (error.status === 401) {
-          setCancelSessionId(null);
-          handleUnauthorized();
-          return;
-        }
-        setCancelSessionError(error.message);
-        void loadBoard();
-      } else {
-        setCancelSessionError("Không thể hủy phiên bàn. Vui lòng thử lại.");
-      }
-    } finally {
-      setCancelSessionSubmitting(false);
-    }
-  };
 
   if (loading) {
     return (
@@ -1349,7 +982,7 @@ export function StaffBoardPage({
                         <button
                           type="button"
                           onClick={() =>
-                            void openCheckoutModal(
+                            openCheckoutModal(
                               req.tableSessionId,
                               req.note?.includes("Chuyển khoản") ? "BANK_TRANSFER" : "CASH",
                             )
@@ -1441,9 +1074,7 @@ export function StaffBoardPage({
                             <div className="mt-1.5 flex flex-wrap gap-1.5">
                               <button
                                 type="button"
-                                onClick={() =>
-                                  void openCheckoutModal(table.activeSession?.id ?? "")
-                                }
+                                onClick={() => openCheckoutModal(table.activeSession?.id ?? "")}
                                 className="rounded-lg bg-sky-700 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-800"
                               >
                                 Thanh toán / Hóa đơn
@@ -1573,594 +1204,44 @@ export function StaffBoardPage({
         ) : null}
       </main>
 
-      <ModalDialog
-        open={cancelModalTarget !== null}
+      <StaffCancelOrderModal
+        target={cancelModalTarget}
+        orders={boardData?.orders ?? []}
+        token={token}
         onClose={closeCancelModal}
-        ariaLabelledBy="staff-cancel-modal-title"
-      >
-        <div className="flex flex-col gap-3">
-          <div className="flex items-start justify-between gap-2">
-            <h2 id="staff-cancel-modal-title" className="text-lg font-bold text-stone-900">
-              {modalContext?.kind === "order"
-                ? modalContext.mode === "REJECT"
-                  ? `Từ chối đợt #${modalContext.order.orderNumber} (${modalContext.order.tableName})`
-                  : `Hủy đợt #${modalContext.order.orderNumber} (${modalContext.order.tableName})`
-                : modalContext?.kind === "item"
-                  ? `Hủy món: ${modalContext.item.itemNameSnapshot}`
-                  : "Xác nhận hủy"}
-            </h2>
-            <button
-              type="button"
-              onClick={closeCancelModal}
-              className="rounded-lg px-2 py-1 text-xs font-semibold text-stone-500 hover:bg-stone-100"
-            >
-              Đóng
-            </button>
-          </div>
+        onUnauthorized={handleUnauthorized}
+        onSuccess={loadBoard}
+        onRefreshBoard={triggerBoardRefresh}
+      />
 
-          {modalContext?.kind === "stale" ? (
-            <div className="flex flex-col gap-3">
-              <div
-                role="alert"
-                className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm text-amber-900"
-              >
-                Trạng thái đơn/món vừa được cập nhật và không thể thao tác hủy nữa.
-              </div>
-              <button
-                type="button"
-                onClick={closeCancelModal}
-                className="rounded-xl bg-stone-900 px-4 py-2 text-sm font-semibold text-white"
-              >
-                Đóng
-              </button>
-            </div>
-          ) : (
-            <form
-              className="flex flex-col gap-3"
-              onSubmit={(event) => void handleSubmitCancelModal(event)}
-            >
-              {modalError ? (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800"
-                >
-                  {modalError}
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap gap-1.5">
-                {QUICK_CANCEL_REASON_CHIPS.map((chip) => (
-                  <button
-                    key={chip}
-                    type="button"
-                    onClick={() => setCancelReason((prev) => appendQuickCancelReason(prev, chip))}
-                    className="rounded-full border border-stone-200 bg-stone-50 px-3 py-1 text-xs font-medium text-stone-700 hover:border-amber-300 hover:bg-amber-50"
-                  >
-                    + {chip}
-                  </button>
-                ))}
-              </div>
-
-              <label className="flex flex-col gap-1 text-sm font-medium text-stone-700">
-                Lý do bắt buộc
-                <textarea
-                  rows={3}
-                  maxLength={CANCEL_REASON_MAX_LENGTH}
-                  value={cancelReason}
-                  onChange={(event) => setCancelReason(event.target.value)}
-                  placeholder="Nhập lý do từ chối hoặc hủy..."
-                  className="rounded-xl border border-stone-300 px-3 py-2 text-sm text-stone-900 outline-none focus:border-amber-600"
-                />
-                <span className="text-right text-xs text-stone-400">
-                  {cancelReason.length}/{CANCEL_REASON_MAX_LENGTH}
-                </span>
-              </label>
-
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={modalSubmitting}
-                  onClick={closeCancelModal}
-                  className="rounded-xl border border-stone-200 px-4 py-2 text-sm font-semibold text-stone-700 hover:bg-stone-100"
-                >
-                  Bỏ qua
-                </button>
-                <button
-                  type="submit"
-                  disabled={modalSubmitting}
-                  className="rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
-                >
-                  {modalSubmitting ? "Đang xử lý..." : "Xác nhận"}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-      </ModalDialog>
-
-      {/* Checkout & Bill Modal */}
-      <ModalDialog
-        open={checkoutSessionId !== null}
+      <StaffCheckoutBillModal
+        request={checkoutModalRequest}
+        token={token}
         onClose={closeCheckoutModal}
-        ariaLabelledBy="staff-checkout-modal-title"
-      >
-        <div className="flex flex-col gap-3">
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <h2 id="staff-checkout-modal-title" className="text-lg font-bold text-stone-900">
-                {billData
-                  ? `Hóa đơn ${billData.table.name} (${billData.session.sessionCode})`
-                  : "Chi tiết hóa đơn & Thanh toán"}
-              </h2>
-              {billData ? (
-                <p className="text-xs text-stone-500">
-                  {billData.table.areaName ? `${billData.table.areaName} · ` : ""}
-                  Mở lúc {formatRequestTime(billData.session.openedAt)}
-                </p>
-              ) : null}
-            </div>
-            <button
-              type="button"
-              disabled={checkoutSubmitting}
-              onClick={closeCheckoutModal}
-              className="rounded-lg px-2 py-1 text-xs font-semibold text-stone-500 hover:bg-stone-100"
-            >
-              Đóng
-            </button>
-          </div>
+        onUnauthorized={handleUnauthorized}
+        onSuccess={handleSessionModalSuccess}
+        onRefreshBoard={triggerBoardRefresh}
+      />
 
-          {billLoading ? (
-            <p className="py-8 text-center text-sm text-stone-500">Đang tải hóa đơn...</p>
-          ) : !billData ? (
-            <div className="space-y-3">
-              <div
-                role="alert"
-                className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm text-rose-800"
-              >
-                {billError ?? "Không thể tải hóa đơn."}
-              </div>
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  onClick={closeCheckoutModal}
-                  className="rounded-xl bg-stone-900 px-4 py-2 text-xs font-semibold text-white"
-                >
-                  Đóng
-                </button>
-              </div>
-            </div>
-          ) : (
-            <form
-              className="flex flex-col gap-3"
-              onSubmit={(event) => void handleSubmitCheckout(event)}
-            >
-              {billData.orders.length === 0 ? (
-                <p className="rounded-xl bg-stone-50 p-3 text-xs text-stone-500">
-                  Phiên bàn chưa có món nào. Có thể thu 0đ để đóng bàn hoặc dùng Hủy phiên.
-                </p>
-              ) : (
-                <div className="max-h-52 overflow-y-auto rounded-xl border border-stone-200 bg-stone-50/70 p-3">
-                  <ul className="space-y-2 text-xs">
-                    {billData.orders.map((order) => {
-                      const roundExcluded =
-                        order.status === "REJECTED" || order.status === "CANCELLED";
-                      return (
-                        <li
-                          key={order.id}
-                          className="space-y-1 border-b border-stone-200 pb-2 last:border-b-0 last:pb-0"
-                        >
-                          <div className="flex items-center justify-between font-semibold text-stone-700">
-                            <span>
-                              Đợt #{order.orderNumber} ({getStaffOrderBadge(order.status).label})
-                            </span>
-                          </div>
-                          {order.items.map((item) => {
-                            const excluded = roundExcluded || item.status === "CANCELLED";
-                            return (
-                              <div
-                                key={item.id}
-                                className={`flex items-start justify-between gap-2 ${
-                                  excluded ? "text-stone-400 line-through" : "text-stone-800"
-                                }`}
-                              >
-                                <span>
-                                  {item.quantity} × {item.itemNameSnapshot}
-                                  {item.modifiersSnapshot.length > 0
-                                    ? ` (${item.modifiersSnapshot.map((m) => m.option).join(", ")})`
-                                    : ""}
-                                </span>
-                                <span className="shrink-0 font-semibold">
-                                  {formatVnd(item.lineTotal)}
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1 text-xs font-medium text-stone-700">
-                  Giảm giá (VND)
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={discountInput}
-                    onChange={(event) => {
-                      setBillError(null);
-                      setDiscountInput(event.target.value);
-                    }}
-                    placeholder="0"
-                    className="rounded-xl border border-stone-300 px-3 py-2 text-sm text-stone-900 outline-none focus:border-sky-600"
-                  />
-                </label>
-                <div className="rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs">
-                  <div className="flex justify-between text-stone-600">
-                    <span>Tạm tính:</span>
-                    <span className="font-semibold text-stone-900">
-                      {formatVnd(liveCheckoutBreakdown.subtotalAmount)}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex justify-between text-stone-600">
-                    <span>Giảm giá:</span>
-                    <span className="font-semibold text-rose-700">
-                      -{formatVnd(liveCheckoutBreakdown.discountAmount)}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex justify-between text-stone-600">
-                    <span>Thuế ({(liveCheckoutBreakdown.taxRateBps / 100).toFixed(0)}%):</span>
-                    <span className="font-semibold text-stone-900">
-                      {formatVnd(liveCheckoutBreakdown.taxAmount)}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex justify-between border-t border-stone-200 pt-1.5 text-sm font-bold text-stone-900">
-                    <span>Tổng phải thu:</span>
-                    <span className="text-sky-800">
-                      {formatVnd(liveCheckoutBreakdown.totalAmount)}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <p className="mb-1.5 text-xs font-semibold text-stone-700">
-                  Phương thức thanh toán
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBillError(null);
-                      setCheckoutMethod("CASH");
-                    }}
-                    className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
-                      checkoutMethod === "CASH"
-                        ? "border-emerald-600 bg-emerald-50 text-emerald-900"
-                        : "border-stone-200 bg-white text-stone-700 hover:bg-stone-50"
-                    }`}
-                  >
-                    Tiền mặt (CASH)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBillError(null);
-                      setCheckoutMethod("BANK_TRANSFER");
-                    }}
-                    className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
-                      checkoutMethod === "BANK_TRANSFER"
-                        ? "border-sky-600 bg-sky-50 text-sky-900"
-                        : "border-stone-200 bg-white text-stone-700 hover:bg-stone-50"
-                    }`}
-                  >
-                    Chuyển khoản VietQR
-                  </button>
-                </div>
-              </div>
-
-              {checkoutMethod === "BANK_TRANSFER" ? (
-                <div className="space-y-2.5">
-                  <VietQrCard
-                    vietqr={billData.vietqr}
-                    amount={liveCheckoutBreakdown.totalAmount}
-                    addInfo={billData.session.sessionCode}
-                    title="VietQR thu tiền tại quầy"
-                  />
-                  <label className="flex flex-col gap-1 text-xs font-medium text-stone-700">
-                    Mã giao dịch / Tham chiếu (tùy chọn)
-                    <input
-                      type="text"
-                      maxLength={PAYMENT_REFERENCE_MAX_LENGTH}
-                      value={referenceCodeInput}
-                      onChange={(event) => setReferenceCodeInput(event.target.value)}
-                      placeholder="Ví dụ: FT26359..."
-                      className="rounded-xl border border-stone-300 px-3 py-2 text-sm text-stone-900 outline-none focus:border-sky-600"
-                    />
-                  </label>
-                </div>
-              ) : null}
-
-              {billData.hasPendingOrders ? (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
-                >
-                  Bàn vẫn còn đơn hàng đang chờ duyệt. Vui lòng duyệt hoặc từ chối hết đơn chờ trước
-                  khi thu tiền và đóng bàn.
-                </div>
-              ) : billData.unservedActiveItemsCount > 0 ? (
-                <label className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
-                  <input
-                    type="checkbox"
-                    checked={confirmUnservedCheckout}
-                    onChange={(event) => {
-                      setBillError(null);
-                      setConfirmUnservedCheckout(event.target.checked);
-                    }}
-                    className="mt-0.5 h-4 w-4 accent-amber-600"
-                  />
-                  <span>
-                    Bàn vẫn còn <strong>{billData.unservedActiveItemsCount}</strong> món chưa đánh
-                    dấu đã phục vụ. Tôi xác nhận vẫn thu tiền và đóng bàn.
-                  </span>
-                </label>
-              ) : null}
-
-              {billError ? (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
-                >
-                  {billError}
-                </div>
-              ) : null}
-
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={checkoutSubmitting}
-                  onClick={closeCheckoutModal}
-                  className="rounded-xl border border-stone-200 px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={
-                    checkoutSubmitting ||
-                    billData.hasPendingOrders ||
-                    !discountParse.valid ||
-                    billData.session.status === "CLOSED" ||
-                    billData.session.status === "CANCELLED"
-                  }
-                  className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {checkoutSubmitting ? "Đang xử lý..." : "Xác nhận đã thu tiền & Đóng bàn"}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-      </ModalDialog>
-
-      {/* Transfer Table Modal */}
-      <ModalDialog
-        open={transferSessionId !== null}
+      <StaffTransferTableModal
+        sessionId={transferSessionId}
+        tables={boardData?.tables ?? []}
+        token={token}
         onClose={closeTransferModal}
-        ariaLabelledBy="staff-transfer-modal-title"
-      >
-        <div className="flex flex-col gap-3">
-          <div className="flex items-start justify-between gap-2">
-            <h2 id="staff-transfer-modal-title" className="text-lg font-bold text-stone-900">
-              {transferSourceTable
-                ? `Chuyển bàn từ ${transferSourceTable.name} (${transferSourceTable.activeSession?.sessionCode ?? ""})`
-                : "Chuyển bàn"}
-            </h2>
-            <button
-              type="button"
-              disabled={transferSubmitting}
-              onClick={closeTransferModal}
-              className="rounded-lg px-2 py-1 text-xs font-semibold text-stone-500 hover:bg-stone-100"
-            >
-              Đóng
-            </button>
-          </div>
+        onUnauthorized={handleUnauthorized}
+        onSuccess={handleSessionModalSuccess}
+        onRefreshBoard={triggerBoardRefresh}
+      />
 
-          {!transferSourceTable ? (
-            <div className="space-y-3">
-              <div
-                role="alert"
-                className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
-              >
-                Phiên bàn vừa đóng hoặc không còn hoạt động.
-              </div>
-              <button
-                type="button"
-                onClick={closeTransferModal}
-                className="rounded-xl bg-stone-900 px-4 py-2 text-xs font-semibold text-white"
-              >
-                Đóng
-              </button>
-            </div>
-          ) : (
-            <form
-              className="flex flex-col gap-3"
-              onSubmit={(event) => void handleSubmitTransfer(event)}
-            >
-              {transferError ? (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
-                >
-                  {transferError}
-                </div>
-              ) : null}
-
-              {transferTargetTables.length === 0 ? (
-                <p className="rounded-xl bg-stone-50 p-3 text-xs text-stone-600">
-                  Hiện không còn bàn trống nào khả dụng để chuyển.
-                </p>
-              ) : (
-                <label className="flex flex-col gap-1 text-xs font-medium text-stone-700">
-                  Chọn bàn trống đích
-                  <select
-                    value={targetTableId}
-                    onChange={(event) => {
-                      setTransferError(null);
-                      setTargetTableId(event.target.value);
-                    }}
-                    className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 outline-none focus:border-sky-600"
-                  >
-                    {transferTargetTables.map((candidate) => (
-                      <option key={candidate.id} value={candidate.id}>
-                        {candidate.name} ({candidate.code})
-                        {candidate.areaName ? ` · ${candidate.areaName}` : ""} ·{" "}
-                        {candidate.capacity} chỗ
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={transferSubmitting}
-                  onClick={closeTransferModal}
-                  className="rounded-xl border border-stone-200 px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-                >
-                  Bỏ qua
-                </button>
-                <button
-                  type="submit"
-                  disabled={
-                    transferSubmitting || transferTargetTables.length === 0 || !targetTableId
-                  }
-                  className="rounded-xl bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
-                >
-                  {transferSubmitting ? "Đang chuyển..." : "Xác nhận chuyển bàn"}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-      </ModalDialog>
-
-      {/* Cancel Session Modal */}
-      <ModalDialog
-        open={cancelSessionId !== null}
+      <StaffCancelSessionModal
+        sessionId={cancelSessionId}
+        tables={boardData?.tables ?? []}
+        token={token}
         onClose={closeCancelSessionModal}
-        ariaLabelledBy="staff-cancel-session-modal-title"
-      >
-        <div className="flex flex-col gap-3">
-          <div className="flex items-start justify-between gap-2">
-            <h2 id="staff-cancel-session-modal-title" className="text-lg font-bold text-stone-900">
-              {cancelSessionTable
-                ? `Hủy phiên ${cancelSessionTable.name} (${cancelSessionTable.activeSession?.sessionCode ?? ""})`
-                : "Hủy phiên bàn"}
-            </h2>
-            <button
-              type="button"
-              disabled={cancelSessionSubmitting}
-              onClick={closeCancelSessionModal}
-              className="rounded-lg px-2 py-1 text-xs font-semibold text-stone-500 hover:bg-stone-100"
-            >
-              Đóng
-            </button>
-          </div>
-
-          {!cancelSessionTable ? (
-            <div className="space-y-3">
-              <div
-                role="alert"
-                className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
-              >
-                Phiên bàn vừa đóng hoặc không còn hoạt động.
-              </div>
-              <button
-                type="button"
-                onClick={closeCancelSessionModal}
-                className="rounded-xl bg-stone-900 px-4 py-2 text-xs font-semibold text-white"
-              >
-                Đóng
-              </button>
-            </div>
-          ) : (
-            <form
-              className="flex flex-col gap-3"
-              onSubmit={(event) => void handleSubmitCancelSession(event)}
-            >
-              <p className="text-xs text-stone-600">
-                Chỉ hủy được phiên chưa có món nào đã phục vụ (SERVED). Toàn bộ đơn/món chưa hủy và
-                yêu cầu phục vụ đang mở sẽ được đóng sạch sẽ.
-              </p>
-
-              {cancelSessionError ? (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
-                >
-                  {cancelSessionError}
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap gap-1.5">
-                {QUICK_SESSION_CANCEL_CHIPS.map((chip) => (
-                  <button
-                    key={chip}
-                    type="button"
-                    onClick={() =>
-                      setCancelSessionReason((prev) => appendQuickCancelReason(prev, chip))
-                    }
-                    className="rounded-full border border-stone-200 bg-stone-50 px-3 py-1 text-xs font-medium text-stone-700 hover:border-rose-300 hover:bg-rose-50"
-                  >
-                    + {chip}
-                  </button>
-                ))}
-              </div>
-
-              <label className="flex flex-col gap-1 text-xs font-medium text-stone-700">
-                Lý do hủy phiên bắt buộc
-                <textarea
-                  rows={3}
-                  maxLength={CANCEL_REASON_MAX_LENGTH}
-                  value={cancelSessionReason}
-                  onChange={(event) => {
-                    setCancelSessionError(null);
-                    setCancelSessionReason(event.target.value);
-                  }}
-                  placeholder="Nhập lý do hủy phiên bàn..."
-                  className="rounded-xl border border-stone-300 px-3 py-2 text-sm text-stone-900 outline-none focus:border-rose-600"
-                />
-                <span className="text-right text-xs text-stone-400">
-                  {cancelSessionReason.length}/{CANCEL_REASON_MAX_LENGTH}
-                </span>
-              </label>
-
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={cancelSessionSubmitting}
-                  onClick={closeCancelSessionModal}
-                  className="rounded-xl border border-stone-200 px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-                >
-                  Bỏ qua
-                </button>
-                <button
-                  type="submit"
-                  disabled={cancelSessionSubmitting}
-                  className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
-                >
-                  {cancelSessionSubmitting ? "Đang hủy..." : "Xác nhận hủy phiên"}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-      </ModalDialog>
+        onUnauthorized={handleUnauthorized}
+        onSuccess={handleSessionModalSuccess}
+        onRefreshBoard={triggerBoardRefresh}
+      />
     </div>
   );
 }
