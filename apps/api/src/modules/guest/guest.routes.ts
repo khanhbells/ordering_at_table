@@ -1,6 +1,7 @@
 import {
   type GuestApiErrorResponse,
   callStaffBodySchema,
+  createGuestOrderBodySchema,
   openTableSessionBodySchema,
   qrTokenParamsSchema,
   sessionIdParamsSchema,
@@ -63,6 +64,17 @@ export function registerGuestRoutes(app: FastifyInstance, guestService: GuestSer
       const body = callStaffBodySchema.parse(request.body ?? {});
       const result = await guestService.callStaff(params.sessionId, body);
       return reply.code(result.created ? 201 : 200).send(result);
+    } catch (error) {
+      return handleRouteError(reply, error);
+    }
+  });
+
+  app.post("/api/public/sessions/:sessionId/orders", async (request, reply) => {
+    try {
+      const params = sessionIdParamsSchema.parse(request.params);
+      const body = createGuestOrderBodySchema.parse(request.body ?? {});
+      const result = await guestService.submitOrder(params.sessionId, body);
+      return reply.code(201).send(result);
     } catch (error) {
       return handleRouteError(reply, error);
     }

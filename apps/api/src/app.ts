@@ -14,11 +14,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     logger: process.env.NODE_ENV !== "test",
   });
 
-  const allowedOrigin = options.corsOrigin ?? process.env.CORS_ORIGIN ?? "http://localhost:5173";
+  const rawAllowedOrigins =
+    options.corsOrigin ?? process.env.CORS_ORIGIN ?? "http://localhost:5173,http://10.10.10.18";
+  const allowedOrigins = rawAllowedOrigins
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter((origin) => origin.length > 0);
 
   app.addHook("onRequest", async (request, reply) => {
     const requestOrigin = request.headers.origin;
-    if (requestOrigin && (allowedOrigin === "*" || requestOrigin === allowedOrigin)) {
+    if (requestOrigin && (allowedOrigins.includes("*") || allowedOrigins.includes(requestOrigin))) {
       reply.header("Access-Control-Allow-Origin", requestOrigin);
       reply.header("Vary", "Origin");
       reply.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
@@ -26,7 +31,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
 
     if (request.method === "OPTIONS") {
-      return reply.code(204).send();
+      await reply.code(204).send();
     }
   });
 

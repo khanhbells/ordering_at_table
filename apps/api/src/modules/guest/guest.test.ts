@@ -1,11 +1,14 @@
 import crypto from "node:crypto";
 import type {
   CallStaffResponse,
+  CreateGuestOrderResponse,
   GuestApiErrorResponse,
   GuestMenuCategory,
   GuestMenuResponse,
+  GuestOrderInfo,
   GuestServiceRequestInfo,
   OpenTableSessionResponse,
+  UnavailableOrderItemDetail,
 } from "@ordering-at-table/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../../app.js";
@@ -13,6 +16,7 @@ import type {
   GuestRepository,
   GuestSessionRecord,
   GuestTableContext,
+  OrderableMenuItemRecord,
   StoreGeofenceConfig,
 } from "./guest.repository.js";
 
@@ -21,6 +25,7 @@ function createInMemoryGuestRepository(overrides?: {
   tableActive?: boolean;
   initialSession?: Partial<GuestSessionRecord>;
   initialCallStaff?: Partial<GuestServiceRequestInfo>;
+  initialOrders?: GuestOrderInfo[];
 }) {
   const store: StoreGeofenceConfig = {
     id: "10000000-0000-4000-8000-000000000001",
@@ -29,6 +34,7 @@ function createInMemoryGuestRepository(overrides?: {
     address: "123 Lê Lợi, Q1",
     geofenceEnabled: true,
     geofenceRadiusM: 100,
+    autoConfirmOrder: true,
     latitude: 10.776889,
     longitude: 106.700806,
     geofenceFallbackMode: "REQUIRE_STAFF_CONFIRM",
@@ -73,6 +79,8 @@ function createInMemoryGuestRepository(overrides?: {
       createdAt: overrides.initialCallStaff.createdAt ?? new Date().toISOString(),
     });
   }
+
+  const orders: GuestOrderInfo[] = [...(overrides?.initialOrders ?? [])];
 
   const categories: GuestMenuCategory[] = [
     {
@@ -130,7 +138,72 @@ function createInMemoryGuestRepository(overrides?: {
         },
       ],
     },
+    {
+      id: "40000000-0000-4000-8000-000000000002",
+      name: "Đồ uống",
+      sortOrder: 2,
+      items: [
+        {
+          id: "50000000-0000-4000-8000-000000000004",
+          categoryId: "40000000-0000-4000-8000-000000000002",
+          name: "Trà Sữa Ô Long",
+          description: "Trà ô long rang đậm vị",
+          basePrice: 38000,
+          imageUrl: null,
+          isAvailable: true,
+          sortOrder: 1,
+          modifierGroups: [
+            {
+              id: "60000000-0000-4000-8000-000000000003",
+              name: "Topping",
+              selectionType: "MULTIPLE",
+              isRequired: false,
+              minSelect: 1,
+              maxSelect: 2,
+              sortOrder: 1,
+              options: [
+                {
+                  id: "70000000-0000-4000-8000-000000000006",
+                  name: "Trân châu trắng",
+                  priceDelta: 8000,
+                  isAvailable: true,
+                  sortOrder: 1,
+                },
+                {
+                  id: "70000000-0000-4000-8000-000000000007",
+                  name: "Thạch dừa",
+                  priceDelta: 6000,
+                  isAvailable: true,
+                  sortOrder: 2,
+                },
+                {
+                  id: "70000000-0000-4000-8000-000000000008",
+                  name: "Kem cheese",
+                  priceDelta: 10000,
+                  isAvailable: false,
+                  sortOrder: 3,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
   ];
+
+  const inactiveItems: OrderableMenuItemRecord[] = [
+    {
+      id: "50000000-0000-4000-8000-000000000007",
+      name: "Món Thử Nghiệm Ẩn",
+      basePrice: 10000,
+      isAvailable: true,
+      isActive: false,
+      categoryIsActive: true,
+      modifierGroups: [],
+    },
+  ];
+
+  let orderTxLock: Promise<void> = Promise.resolve();
 
   const repository: GuestRepository = {
     async findTableContextByQrToken(qrToken: string): Promise<GuestTableContext | null> {
@@ -214,12 +287,107 @@ function createInMemoryGuestRepository(overrides?: {
       serviceRequests.push(createdRequest);
       return { created: true, request: createdRequest };
     },
+
+    async findOrderableMenuItemsByIds(_storeId, menuItemIds) {
+      const allMenuItems: OrderableMenuItemRecord[] = [
+        ...categories.flatMap((category) =>
+          category.items.map((item) => ({
+            id: item.id,
+            name: item.name,
+            basePrice: item.basePrice,
+            isAvailable: item.isAvailable,
+            isActive: true,
+            categoryIsActive: true,
+            modifierGroups: item.modifierGroups,
+          })),
+        ),
+        ...inactiveItems,
+      ];
+      return allMenuItems.filter((item) => menuItemIds.includes(item.id));
+    },
+
+    async createOrderInTransaction(input) {
+      const previous = orderTxLock;
+      let release: () => void = () => {};
+      orderTxLock = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      try {
+        await Promise.resolve();
+        const session = sessions.find((s) => s.id === input.tableSessionId);
+        if (!session) {
+          return { ok: false, reason: "SESSION_NOT_FOUND" };
+        }
+        if (session.status !== "OPEN" && session.status !== "BILL_REQUESTED") {
+          return { ok: false, reason: "SESSION_CLOSED" };
+        }
+        if (session.status === "BILL_REQUESTED") {
+          session.status = "OPEN";
+        }
+
+        const sessionOrders = orders.filter((o) => o.tableSessionId === input.tableSessionId);
+        const maxOrderNumber = sessionOrders.reduce(
+          (max, current) => Math.max(max, current.orderNumber),
+          0,
+        );
+        const orderId = crypto.randomUUID();
+        const nowIso = new Date().toISOString();
+
+        const createdOrder: GuestOrderInfo = {
+          id: orderId,
+          tableSessionId: input.tableSessionId,
+          orderNumber: maxOrderNumber + 1,
+          guestDeviceId: input.guestDeviceId,
+          guestName: input.guestName,
+          status: input.status,
+          locationStatus: input.locationStatus,
+          distanceMeters: input.distanceMeters,
+          gpsAccuracyM: input.gpsAccuracyM,
+          note: input.note,
+          confirmedAt: input.confirmedAt ? input.confirmedAt.toISOString() : null,
+          createdAt: nowIso,
+          items: input.items.map((item) => ({
+            id: crypto.randomUUID(),
+            orderId,
+            menuItemId: item.menuItemId,
+            itemNameSnapshot: item.itemNameSnapshot,
+            unitPriceSnapshot: item.unitPriceSnapshot,
+            modifiersPriceTotal: item.modifiersPriceTotal,
+            modifiersSnapshot: item.modifiersSnapshot,
+            quantity: item.quantity,
+            lineTotal: item.lineTotal,
+            status: "PENDING",
+            note: item.note,
+            cancelReason: null,
+            createdAt: nowIso,
+          })),
+        };
+        orders.push(createdOrder);
+
+        return {
+          ok: true,
+          order: createdOrder,
+          session: { ...session },
+        };
+      } finally {
+        release();
+      }
+    },
+
+    async listOrdersBySessionId(tableSessionId) {
+      return orders
+        .filter((o) => o.tableSessionId === tableSessionId)
+        .sort((a, b) => a.orderNumber - b.orderNumber);
+    },
   };
 
   return {
     repository,
     sessions,
     serviceRequests,
+    orders,
+    categories,
   };
 }
 
@@ -387,10 +555,12 @@ describe("Guest QR session, menu, and call-staff API", () => {
     expect(body.session?.id).toBe("90000000-0000-4000-8000-000000000010");
     expect(body.activeCallStaffRequest?.status).toBe("OPEN");
     expect(body.activeCallStaffRequest?.note).toBe("Xin thêm giấy");
-    expect(body.categories).toHaveLength(1);
+    expect(body.categories).toHaveLength(2);
     expect(body.categories[0]?.items).toHaveLength(2);
     expect(body.categories[0]?.items[0]?.modifierGroups[0]?.options).toHaveLength(2);
     expect(body.categories[0]?.items[1]?.isAvailable).toBe(false);
+    expect(body.orders).toEqual([]);
+    expect(body.sessionSubtotalAmount).toBe(0);
   });
 
   it("AC-6 & AC-7: creates CALL_STAFF request once and prevents duplicates under rapid/concurrent calls", async () => {
@@ -489,5 +659,670 @@ describe("Guest QR session, menu, and call-staff API", () => {
     expect(farRes.json<GuestApiErrorResponse>().error.code).toBe("GEOFENCE_OUT_OF_RANGE");
     expect(serviceRequests).toHaveLength(0);
     expect(openEnv.serviceRequests).toHaveLength(0);
+  });
+
+  it("SPEC-002 AC-1 & AC-2: creates sequential order rounds, respects autoConfirmOrder, and snapshots immutable prices", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000101";
+    const { repository, categories } = createInMemoryGuestRepository({
+      store: { autoConfirmOrder: true },
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+    const app = createTestApp(repository);
+
+    // Round 1: client attempts to inject bogus unitPriceSnapshot & lineTotal -> ignored
+    const res1 = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        guestDeviceId: "device-1",
+        guestName: "  Minh  ",
+        note: "  Mang ra nhanh giúp  ",
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000010"],
+            quantity: 2,
+            note: "  Ít hành  ",
+            unitPriceSnapshot: 1,
+            lineTotal: 1,
+          },
+        ],
+      },
+    });
+    expect(res1.statusCode).toBe(201);
+    const body1 = res1.json<CreateGuestOrderResponse>();
+    expect(body1.order.orderNumber).toBe(1);
+    expect(body1.order.status).toBe("CONFIRMED");
+    expect(body1.order.confirmedAt).not.toBeNull();
+    expect(body1.order.guestName).toBe("Minh");
+    expect(body1.order.note).toBe("Mang ra nhanh giúp");
+    expect(body1.order.items[0]).toMatchObject({
+      itemNameSnapshot: "Phở Bò Đặc Biệt",
+      unitPriceSnapshot: 65000,
+      modifiersPriceTotal: 15000,
+      quantity: 2,
+      lineTotal: 160000,
+      note: "Ít hành",
+      status: "PENDING",
+      modifiersSnapshot: [
+        {
+          group: "Kích cỡ tô",
+          option: "Tô đặc biệt",
+          price_delta: 15000,
+        },
+      ],
+    });
+
+    // Mutate menu item price & name after round 1 -> old snapshot must remain unchanged
+    const pho = categories[0]?.items[0];
+    if (pho) {
+      pho.basePrice = 99000;
+      pho.name = "Phở Đã Đổi Giá";
+    }
+
+    // Round 2
+    const res2 = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000004",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000006"],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(res2.statusCode).toBe(201);
+    const body2 = res2.json<CreateGuestOrderResponse>();
+    expect(body2.order.orderNumber).toBe(2);
+
+    const menuRes = await app.inject({
+      method: "GET",
+      url: "/api/public/tables/qr-b01-demo/menu",
+    });
+    const menuBody = menuRes.json<GuestMenuResponse>();
+    expect(menuBody.orders).toHaveLength(2);
+    expect(menuBody.orders[0]?.items[0]?.itemNameSnapshot).toBe("Phở Bò Đặc Biệt");
+    expect(menuBody.orders[0]?.items[0]?.unitPriceSnapshot).toBe(65000);
+    expect(menuBody.orders[0]?.items[0]?.lineTotal).toBe(160000);
+
+    // autoConfirmOrder = false -> PENDING
+    const pendingSessionId = "90000000-0000-4000-8000-000000000102";
+    const pendingEnv = createInMemoryGuestRepository({
+      store: { autoConfirmOrder: false },
+      initialSession: { id: pendingSessionId, status: "OPEN" },
+    });
+    const pendingApp = createTestApp(pendingEnv.repository);
+    const pendingRes = await pendingApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${pendingSessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(pendingRes.statusCode).toBe(201);
+    const pendingBody = pendingRes.json<CreateGuestOrderResponse>();
+    expect(pendingBody.order.status).toBe("PENDING");
+    expect(pendingBody.order.confirmedAt).toBeNull();
+  });
+
+  it("SPEC-002 AC-3: rejects invalid modifier selections with 400 INVALID_MODIFIER_SELECTION", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000103";
+    const { repository, orders } = createInMemoryGuestRepository({
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+    const app = createTestApp(repository);
+
+    // 1. Missing required SINGLE modifier
+    const missingReq = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: [],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(missingReq.statusCode).toBe(400);
+    expect(missingReq.json<GuestApiErrorResponse>().error.code).toBe("INVALID_MODIFIER_SELECTION");
+
+    // 2. Selecting 2 options in SINGLE group
+    const multiInSingle = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: [
+              "70000000-0000-4000-8000-000000000009",
+              "70000000-0000-4000-8000-000000000010",
+            ],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(multiInSingle.statusCode).toBe(400);
+    expect(multiInSingle.json<GuestApiErrorResponse>().error.code).toBe(
+      "INVALID_MODIFIER_SELECTION",
+    );
+
+    // 3. Less than minSelect in MULTIPLE group (minSelect=1)
+    const belowMin = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000004",
+            modifierOptionIds: [],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(belowMin.statusCode).toBe(400);
+    expect(belowMin.json<GuestApiErrorResponse>().error.code).toBe("INVALID_MODIFIER_SELECTION");
+
+    // 4. Exceeding maxSelect in MULTIPLE group (maxSelect=2, sending 3)
+    const overMax = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000004",
+            modifierOptionIds: [
+              "70000000-0000-4000-8000-000000000006",
+              "70000000-0000-4000-8000-000000000007",
+              "70000000-0000-4000-8000-000000000008",
+            ],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(overMax.statusCode).toBe(400);
+    expect(overMax.json<GuestApiErrorResponse>().error.code).toBe("INVALID_MODIFIER_SELECTION");
+
+    // 5. Modifier option belonging to a different item
+    const crossItemOption = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000006"],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(crossItemOption.statusCode).toBe(400);
+    expect(crossItemOption.json<GuestApiErrorResponse>().error.code).toBe(
+      "INVALID_MODIFIER_SELECTION",
+    );
+
+    expect(orders).toHaveLength(0);
+  });
+
+  it("SPEC-002 AC-4: blocks entire order with 409 ITEM_UNAVAILABLE when any item/option is sold out or inactive", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000104";
+    const { repository, orders } = createInMemoryGuestRepository({
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+    const app = createTestApp(repository);
+
+    // 1. Sold-out item mixed with available item
+    const soldOutItemRes = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+            quantity: 1,
+          },
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000003",
+            modifierOptionIds: [],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(soldOutItemRes.statusCode).toBe(409);
+    const soldOutBody = soldOutItemRes.json<GuestApiErrorResponse>();
+    expect(soldOutBody.error.code).toBe("ITEM_UNAVAILABLE");
+    expect(
+      soldOutBody.error.details?.unavailableItems as UnavailableOrderItemDetail[],
+    ).toMatchObject([
+      {
+        type: "MENU_ITEM",
+        menuItemId: "50000000-0000-4000-8000-000000000003",
+        reason: "OUT_OF_STOCK",
+      },
+    ]);
+
+    // 2. Inactive item + sold-out modifier option
+    const mixedUnavailableRes = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000007",
+            modifierOptionIds: [],
+            quantity: 1,
+          },
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000004",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000008"],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(mixedUnavailableRes.statusCode).toBe(409);
+    const mixedBody = mixedUnavailableRes.json<GuestApiErrorResponse>();
+    expect(mixedBody.error.code).toBe("ITEM_UNAVAILABLE");
+    expect(mixedBody.error.details?.unavailableItems).toHaveLength(2);
+    expect(orders).toHaveLength(0);
+  });
+
+  it("SPEC-002 AC-5: handles BILL_REQUESTED -> OPEN transition, CLOSED/CANCELLED (409), missing session (404), inactive table (404), and invalid body (400)", async () => {
+    // 1. BILL_REQUESTED -> allows order and transitions back to OPEN
+    const billSessionId = "90000000-0000-4000-8000-000000000105";
+    const billEnv = createInMemoryGuestRepository({
+      initialSession: { id: billSessionId, status: "BILL_REQUESTED" },
+    });
+    const billApp = createTestApp(billEnv.repository);
+    const billRes = await billApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${billSessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(billRes.statusCode).toBe(201);
+    expect(billRes.json<CreateGuestOrderResponse>().session.status).toBe("OPEN");
+    expect(billEnv.sessions[0]?.status).toBe("OPEN");
+
+    // 2. CLOSED / CANCELLED -> 409 SESSION_CLOSED
+    for (const status of ["CLOSED", "CANCELLED"] as const) {
+      const closedId = "90000000-0000-4000-8000-000000000106";
+      const closedEnv = createInMemoryGuestRepository({
+        initialSession: { id: closedId, status },
+      });
+      const closedApp = createTestApp(closedEnv.repository);
+      const closedRes = await closedApp.inject({
+        method: "POST",
+        url: `/api/public/sessions/${closedId}/orders`,
+        payload: {
+          items: [
+            {
+              menuItemId: "50000000-0000-4000-8000-000000000001",
+              modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+              quantity: 1,
+            },
+          ],
+        },
+      });
+      expect(closedRes.statusCode).toBe(409);
+      expect(closedRes.json<GuestApiErrorResponse>().error.code).toBe("SESSION_CLOSED");
+    }
+
+    // 3. Unknown session -> 404 SESSION_NOT_FOUND; invalid UUID / empty items -> 400
+    const missingRes = await billApp.inject({
+      method: "POST",
+      url: "/api/public/sessions/90000000-0000-4000-8000-999999999999/orders",
+      payload: {
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(missingRes.statusCode).toBe(404);
+    expect(missingRes.json<GuestApiErrorResponse>().error.code).toBe("SESSION_NOT_FOUND");
+
+    const badUuidRes = await billApp.inject({
+      method: "POST",
+      url: "/api/public/sessions/bad-uuid/orders",
+      payload: { items: [] },
+    });
+    expect(badUuidRes.statusCode).toBe(400);
+
+    const emptyItemsRes = await billApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${billSessionId}/orders`,
+      payload: { items: [] },
+    });
+    expect(emptyItemsRes.statusCode).toBe(400);
+
+    // 4. Inactive table -> 404 TABLE_NOT_FOUND
+    const inactiveEnv = createInMemoryGuestRepository({
+      tableActive: false,
+      initialSession: { id: "90000000-0000-4000-8000-000000000107", status: "OPEN" },
+    });
+    const inactiveApp = createTestApp(inactiveEnv.repository);
+    const inactiveRes = await inactiveApp.inject({
+      method: "POST",
+      url: "/api/public/sessions/90000000-0000-4000-8000-000000000107/orders",
+      payload: {
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(inactiveRes.statusCode).toBe(404);
+    expect(inactiveRes.json<GuestApiErrorResponse>().error.code).toBe("TABLE_NOT_FOUND");
+  });
+
+  it("SPEC-002 AC-6: enforces backend Geofencing on POST /orders and records location metadata", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000108";
+    const validItems = [
+      {
+        menuItemId: "50000000-0000-4000-8000-000000000001",
+        modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+        quantity: 1,
+      },
+    ];
+
+    // Out of range -> 403
+    const outEnv = createInMemoryGuestRepository({
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+    const outApp = createTestApp(outEnv.repository);
+    const outRes = await outApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: { latitude: 10.79, longitude: 106.71, items: validItems },
+    });
+    expect(outRes.statusCode).toBe(403);
+    expect(outRes.json<GuestApiErrorResponse>().error.code).toBe("GEOFENCE_OUT_OF_RANGE");
+
+    // Missing GPS + BLOCK -> 403
+    const blockEnv = createInMemoryGuestRepository({
+      store: { geofenceFallbackMode: "BLOCK" },
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+    const blockApp = createTestApp(blockEnv.repository);
+    const blockRes = await blockApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: { items: validItems },
+    });
+    expect(blockRes.statusCode).toBe(403);
+    expect(blockRes.json<GuestApiErrorResponse>().error.code).toBe("GEOFENCE_GPS_REQUIRED");
+
+    // Missing GPS + PIN_BYPASS -> checks PIN and stores GPS_UNAVAILABLE
+    const pinEnv = createInMemoryGuestRepository({
+      store: { geofenceFallbackMode: "PIN_BYPASS" },
+      initialSession: { id: sessionId, status: "OPEN", sessionPin: "1234" },
+    });
+    const pinApp = createTestApp(pinEnv.repository);
+    const noPinRes = await pinApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: { items: validItems },
+    });
+    expect(noPinRes.statusCode).toBe(403);
+    expect(noPinRes.json<GuestApiErrorResponse>().error.code).toBe("GEOFENCE_PIN_REQUIRED");
+
+    const okPinRes = await pinApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: { sessionPin: "1234", items: validItems },
+    });
+    expect(okPinRes.statusCode).toBe(201);
+    const okPinBody = okPinRes.json<CreateGuestOrderResponse>();
+    expect(okPinBody.order.locationStatus).toBe("GPS_UNAVAILABLE");
+    expect(okPinBody.order.distanceMeters).toBeNull();
+    expect(okPinBody.order.status).toBe("CONFIRMED");
+
+    // Missing GPS + REQUIRE_STAFF_CONFIRM -> must stay PENDING even when autoConfirmOrder = true (ADR-0002)
+    const confirmEnv = createInMemoryGuestRepository({
+      store: { autoConfirmOrder: true, geofenceFallbackMode: "REQUIRE_STAFF_CONFIRM" },
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+    const confirmApp = createTestApp(confirmEnv.repository);
+    const confirmRes = await confirmApp.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: { items: validItems },
+    });
+    expect(confirmRes.statusCode).toBe(201);
+    const confirmBody = confirmRes.json<CreateGuestOrderResponse>();
+    expect(confirmBody.geofence.requiresStaffConfirm).toBe(true);
+    expect(confirmBody.order.locationStatus).toBe("GPS_UNAVAILABLE");
+    expect(confirmBody.order.status).toBe("PENDING");
+    expect(confirmBody.order.confirmedAt).toBeNull();
+  });
+
+  it("SPEC-002 AC-7: assigns distinct sequential orderNumber under concurrent Promise.all submissions", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000109";
+    const { repository, orders } = createInMemoryGuestRepository({
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+    const app = createTestApp(repository);
+
+    const payloadA = {
+      guestDeviceId: "device-a",
+      latitude: 10.776889,
+      longitude: 106.700806,
+      items: [
+        {
+          menuItemId: "50000000-0000-4000-8000-000000000001",
+          modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+          quantity: 1,
+        },
+      ],
+    };
+
+    const [resA, resB] = await Promise.all([
+      app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/orders`,
+        payload: payloadA,
+      }),
+      app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/orders`,
+        payload: { ...payloadA, guestDeviceId: "device-b" },
+      }),
+    ]);
+
+    expect(resA.statusCode).toBe(201);
+    expect(resB.statusCode).toBe(201);
+    const orderNumbers = [
+      resA.json<CreateGuestOrderResponse>().order.orderNumber,
+      resB.json<CreateGuestOrderResponse>().order.orderNumber,
+    ].sort((a, b) => a - b);
+    expect(orderNumbers).toEqual([1, 2]);
+    expect(orders).toHaveLength(2);
+  });
+
+  it("SPEC-002 AC-8: returns all table session orders sorted and excludes cancelled items/orders from sessionSubtotalAmount", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000110";
+    const now = new Date().toISOString();
+    const { repository } = createInMemoryGuestRepository({
+      initialSession: { id: sessionId, status: "OPEN" },
+      initialOrders: [
+        {
+          id: "a0000000-0000-4000-8000-000000000002",
+          tableSessionId: sessionId,
+          orderNumber: 2,
+          guestDeviceId: "dev-2",
+          guestName: "Lan",
+          status: "CONFIRMED",
+          locationStatus: "VERIFIED",
+          distanceMeters: 12,
+          gpsAccuracyM: 10,
+          note: null,
+          confirmedAt: now,
+          createdAt: now,
+          items: [
+            {
+              id: "b0000000-0000-4000-8000-000000000003",
+              orderId: "a0000000-0000-4000-8000-000000000002",
+              menuItemId: "50000000-0000-4000-8000-000000000004",
+              itemNameSnapshot: "Trà Sữa Ô Long",
+              unitPriceSnapshot: 38000,
+              modifiersPriceTotal: 8000,
+              modifiersSnapshot: [
+                { group: "Topping", option: "Trân châu trắng", price_delta: 8000 },
+              ],
+              quantity: 1,
+              lineTotal: 46000,
+              status: "SERVED",
+              note: null,
+              cancelReason: null,
+              createdAt: now,
+            },
+            {
+              id: "b0000000-0000-4000-8000-000000000004",
+              orderId: "a0000000-0000-4000-8000-000000000002",
+              menuItemId: "50000000-0000-4000-8000-000000000001",
+              itemNameSnapshot: "Món bị hủy",
+              unitPriceSnapshot: 65000,
+              modifiersPriceTotal: 0,
+              modifiersSnapshot: [],
+              quantity: 1,
+              lineTotal: 65000,
+              status: "CANCELLED",
+              note: null,
+              cancelReason: "Hết nguyên liệu",
+              createdAt: now,
+            },
+          ],
+        },
+        {
+          id: "a0000000-0000-4000-8000-000000000001",
+          tableSessionId: sessionId,
+          orderNumber: 1,
+          guestDeviceId: "dev-1",
+          guestName: "Minh",
+          status: "SERVED",
+          locationStatus: "VERIFIED",
+          distanceMeters: 10,
+          gpsAccuracyM: 10,
+          note: null,
+          confirmedAt: now,
+          createdAt: now,
+          items: [
+            {
+              id: "b0000000-0000-4000-8000-000000000001",
+              orderId: "a0000000-0000-4000-8000-000000000001",
+              menuItemId: "50000000-0000-4000-8000-000000000001",
+              itemNameSnapshot: "Phở Bò Đặc Biệt",
+              unitPriceSnapshot: 65000,
+              modifiersPriceTotal: 15000,
+              modifiersSnapshot: [
+                { group: "Kích cỡ tô", option: "Tô đặc biệt", price_delta: 15000 },
+              ],
+              quantity: 1,
+              lineTotal: 80000,
+              status: "SERVED",
+              note: null,
+              cancelReason: null,
+              createdAt: now,
+            },
+          ],
+        },
+        {
+          id: "a0000000-0000-4000-8000-000000000003",
+          tableSessionId: sessionId,
+          orderNumber: 3,
+          guestDeviceId: "dev-3",
+          guestName: null,
+          status: "REJECTED",
+          locationStatus: "VERIFIED",
+          distanceMeters: 10,
+          gpsAccuracyM: 10,
+          note: null,
+          confirmedAt: null,
+          createdAt: now,
+          items: [
+            {
+              id: "b0000000-0000-4000-8000-000000000005",
+              orderId: "a0000000-0000-4000-8000-000000000003",
+              menuItemId: "50000000-0000-4000-8000-000000000001",
+              itemNameSnapshot: "Đơn bị từ chối",
+              unitPriceSnapshot: 65000,
+              modifiersPriceTotal: 0,
+              modifiersSnapshot: [],
+              quantity: 2,
+              lineTotal: 130000,
+              status: "PENDING",
+              note: null,
+              cancelReason: null,
+              createdAt: now,
+            },
+          ],
+        },
+      ],
+    });
+    const app = createTestApp(repository);
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/public/tables/qr-b01-demo/menu",
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json<GuestMenuResponse>();
+    expect(body.orders.map((o) => o.orderNumber)).toEqual([1, 2, 3]);
+    // 80000 (Round 1) + 46000 (Round 2 active item) = 126000 (cancelled item 65000 & rejected order 130000 excluded)
+    expect(body.sessionSubtotalAmount).toBe(126000);
   });
 });

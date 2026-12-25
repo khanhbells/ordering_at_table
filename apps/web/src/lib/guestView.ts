@@ -4,6 +4,8 @@ import {
   type GuestMenuCategory,
   type GuestMenuItem,
   type GuestModifierGroup,
+  type OrderItemStatus,
+  type OrderStatus,
 } from "@ordering-at-table/shared";
 import { formatVnd } from "./currency.js";
 
@@ -101,4 +103,35 @@ export function appendQuickStaffNote(
     return currentNote;
   }
   return next;
+}
+
+export interface StatusBadgeStyle {
+  label: string;
+  className: string;
+}
+
+const ORDER_STATUS_BADGES: Record<OrderStatus, StatusBadgeStyle> = {
+  PENDING: { label: "Chờ xác nhận", className: "bg-amber-100 text-amber-800" },
+  CONFIRMED: { label: "Đã tiếp nhận", className: "bg-sky-100 text-sky-800" },
+  PREPARING: { label: "Đang chế biến", className: "bg-indigo-100 text-indigo-800" },
+  READY: { label: "Sẵn sàng phục vụ", className: "bg-teal-100 text-teal-800" },
+  SERVED: { label: "Đã phục vụ", className: "bg-emerald-100 text-emerald-800" },
+  REJECTED: { label: "Từ chối", className: "bg-rose-100 text-rose-700" },
+  CANCELLED: { label: "Đã hủy", className: "bg-stone-200 text-stone-600" },
+};
+
+const ORDER_ITEM_STATUS_BADGES: Record<OrderItemStatus, StatusBadgeStyle> = {
+  PENDING: { label: "Chờ làm", className: "bg-amber-50 text-amber-800" },
+  PREPARING: { label: "Đang làm", className: "bg-indigo-50 text-indigo-800" },
+  READY: { label: "Ra món", className: "bg-teal-50 text-teal-800" },
+  SERVED: { label: "Đã lên món", className: "bg-emerald-50 text-emerald-800" },
+  CANCELLED: { label: "Đã hủy", className: "bg-rose-50 text-rose-700" },
+};
+
+export function getOrderStatusBadge(status: OrderStatus): StatusBadgeStyle {
+  return ORDER_STATUS_BADGES[status];
+}
+
+export function getOrderItemStatusBadge(status: OrderItemStatus): StatusBadgeStyle {
+  return ORDER_ITEM_STATUS_BADGES[status];
 }

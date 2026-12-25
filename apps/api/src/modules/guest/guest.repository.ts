@@ -6,16 +6,22 @@ import type {
   GuestMenuItem,
   GuestModifierGroup,
   GuestModifierOption,
+  GuestOrderInfo,
+  GuestOrderItemInfo,
   GuestServiceRequestInfo,
   GuestStoreInfo,
   GuestTableInfo,
   GuestTableSessionInfo,
+  LocationStatus,
   ModifierSelectionType,
+  ModifierSnapshotItem,
+  OrderItemStatus,
+  OrderStatus,
   ServiceRequestStatus,
   ServiceRequestType,
   TableSessionStatus,
 } from "@ordering-at-table/shared";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { Database } from "../../db/client.js";
 import {
   areas,
@@ -24,6 +30,8 @@ import {
   menuItems,
   modifierGroups,
   modifierOptions,
+  orderItems,
+  orders,
   serviceRequests,
   stores,
   tableSessions,
@@ -31,6 +39,7 @@ import {
 } from "../../db/schema.js";
 
 export interface StoreGeofenceConfig extends GuestStoreInfo {
+  autoConfirmOrder: boolean;
   latitude: number | null;
   longitude: number | null;
   geofenceFallbackMode: GeofenceFallbackMode;
@@ -54,6 +63,45 @@ export interface GuestSessionContext {
   session: GuestSessionRecord;
 }
 
+export interface OrderableMenuItemRecord {
+  id: string;
+  name: string;
+  basePrice: number;
+  isAvailable: boolean;
+  isActive: boolean;
+  categoryIsActive: boolean;
+  modifierGroups: GuestModifierGroup[];
+}
+
+export interface CreateOrderItemRecordInput {
+  menuItemId: string;
+  itemNameSnapshot: string;
+  unitPriceSnapshot: number;
+  modifiersPriceTotal: number;
+  modifiersSnapshot: ModifierSnapshotItem[];
+  quantity: number;
+  lineTotal: number;
+  note: string | null;
+}
+
+export interface CreateOrderTransactionInput {
+  storeId: string;
+  tableSessionId: string;
+  guestDeviceId: string | null;
+  guestName: string | null;
+  status: OrderStatus;
+  locationStatus: LocationStatus;
+  distanceMeters: number | null;
+  gpsAccuracyM: number | null;
+  note: string | null;
+  confirmedAt: Date | null;
+  items: CreateOrderItemRecordInput[];
+}
+
+export type CreateOrderTransactionResult =
+  | { ok: true; order: GuestOrderInfo; session: GuestSessionRecord }
+  | { ok: false; reason: "SESSION_NOT_FOUND" | "SESSION_CLOSED" };
+
 export interface GuestRepository {
   findTableContextByQrToken(qrToken: string): Promise<GuestTableContext | null>;
   findActiveSessionByTableId(tableId: string): Promise<GuestSessionRecord | null>;
@@ -70,6 +118,14 @@ export interface GuestRepository {
     tableSessionId: string;
     note: string | null;
   }): Promise<{ created: boolean; request: GuestServiceRequestInfo }>;
+  findOrderableMenuItemsByIds(
+    storeId: string,
+    menuItemIds: string[],
+  ): Promise<OrderableMenuItemRecord[]>;
+  createOrderInTransaction(
+    input: CreateOrderTransactionInput,
+  ): Promise<CreateOrderTransactionResult>;
+  listOrdersBySessionId(tableSessionId: string): Promise<GuestOrderInfo[]>;
 }
 
 interface PgErrorLike {
@@ -101,10 +157,108 @@ function toStoreGeofenceConfig(row: typeof stores.$inferSelect): StoreGeofenceCo
     address: row.address,
     geofenceEnabled: row.geofenceEnabled,
     geofenceRadiusM: row.geofenceRadiusM,
+    autoConfirmOrder: row.autoConfirmOrder,
     latitude: row.latitude !== null ? Number(row.latitude) : null,
     longitude: row.longitude !== null ? Number(row.longitude) : null,
     geofenceFallbackMode: row.geofenceFallbackMode as GeofenceFallbackMode,
   };
+}
+
+function toOrderItemInfo(row: typeof orderItems.$inferSelect): GuestOrderItemInfo {
+  return {
+    id: row.id,
+    orderId: row.orderId,
+    menuItemId: row.menuItemId,
+    itemNameSnapshot: row.itemNameSnapshot,
+    unitPriceSnapshot: row.unitPriceSnapshot,
+    modifiersPriceTotal: row.modifiersPriceTotal,
+    modifiersSnapshot: row.modifiersSnapshot,
+    quantity: row.quantity,
+    lineTotal: row.lineTotal,
+    status: row.status as OrderItemStatus,
+    note: row.note,
+    cancelReason: row.cancelReason,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function toOrderInfo(row: typeof orders.$inferSelect, items: GuestOrderItemInfo[]): GuestOrderInfo {
+  return {
+    id: row.id,
+    tableSessionId: row.tableSessionId,
+    orderNumber: row.orderNumber,
+    guestDeviceId: row.guestDeviceId,
+    guestName: row.guestName,
+    status: row.status as OrderStatus,
+    locationStatus: row.locationStatus as LocationStatus,
+    distanceMeters: row.distanceMeters,
+    gpsAccuracyM: row.gpsAccuracyM,
+    note: row.note,
+    confirmedAt: row.confirmedAt ? row.confirmedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+    items,
+  };
+}
+
+async function fetchModifierGroupsByItemIds(
+  db: Database,
+  itemIds: string[],
+): Promise<Map<string, GuestModifierGroup[]>> {
+  const groupMapByItemId = new Map<string, GuestModifierGroup[]>();
+  if (itemIds.length === 0) {
+    return groupMapByItemId;
+  }
+
+  const attachmentRows = await db
+    .select({
+      menuItemId: menuItemModifierGroups.menuItemId,
+      attachSortOrder: menuItemModifierGroups.sortOrder,
+      group: modifierGroups,
+    })
+    .from(menuItemModifierGroups)
+    .innerJoin(modifierGroups, eq(menuItemModifierGroups.modifierGroupId, modifierGroups.id))
+    .where(inArray(menuItemModifierGroups.menuItemId, itemIds))
+    .orderBy(asc(menuItemModifierGroups.sortOrder), asc(modifierGroups.sortOrder));
+
+  const groupIds = Array.from(new Set(attachmentRows.map((row) => row.group.id)));
+  const optionsByGroupId = new Map<string, GuestModifierOption[]>();
+
+  if (groupIds.length > 0) {
+    const optionRows = await db
+      .select()
+      .from(modifierOptions)
+      .where(inArray(modifierOptions.groupId, groupIds))
+      .orderBy(asc(modifierOptions.sortOrder), asc(modifierOptions.name));
+
+    for (const option of optionRows) {
+      const list = optionsByGroupId.get(option.groupId) ?? [];
+      list.push({
+        id: option.id,
+        name: option.name,
+        priceDelta: option.priceDelta,
+        isAvailable: option.isAvailable,
+        sortOrder: option.sortOrder,
+      });
+      optionsByGroupId.set(option.groupId, list);
+    }
+  }
+
+  for (const attachment of attachmentRows) {
+    const groups = groupMapByItemId.get(attachment.menuItemId) ?? [];
+    groups.push({
+      id: attachment.group.id,
+      name: attachment.group.name,
+      selectionType: attachment.group.selectionType as ModifierSelectionType,
+      isRequired: attachment.group.isRequired,
+      minSelect: attachment.group.minSelect,
+      maxSelect: attachment.group.maxSelect,
+      sortOrder: attachment.attachSortOrder,
+      options: optionsByGroupId.get(attachment.group.id) ?? [],
+    });
+    groupMapByItemId.set(attachment.menuItemId, groups);
+  }
+
+  return groupMapByItemId;
 }
 
 function toSessionRecord(row: typeof tableSessions.$inferSelect): GuestSessionRecord {
@@ -270,58 +424,7 @@ export function createPgGuestRepository(db: Database): GuestRepository {
         .orderBy(asc(menuItems.sortOrder), asc(menuItems.name));
 
       const itemIds = itemRows.map((item) => item.id);
-      const groupMapByItemId = new Map<string, GuestModifierGroup[]>();
-
-      if (itemIds.length > 0) {
-        const attachmentRows = await db
-          .select({
-            menuItemId: menuItemModifierGroups.menuItemId,
-            attachSortOrder: menuItemModifierGroups.sortOrder,
-            group: modifierGroups,
-          })
-          .from(menuItemModifierGroups)
-          .innerJoin(modifierGroups, eq(menuItemModifierGroups.modifierGroupId, modifierGroups.id))
-          .where(inArray(menuItemModifierGroups.menuItemId, itemIds))
-          .orderBy(asc(menuItemModifierGroups.sortOrder), asc(modifierGroups.sortOrder));
-
-        const groupIds = Array.from(new Set(attachmentRows.map((row) => row.group.id)));
-        const optionsByGroupId = new Map<string, GuestModifierOption[]>();
-
-        if (groupIds.length > 0) {
-          const optionRows = await db
-            .select()
-            .from(modifierOptions)
-            .where(inArray(modifierOptions.groupId, groupIds))
-            .orderBy(asc(modifierOptions.sortOrder), asc(modifierOptions.name));
-
-          for (const option of optionRows) {
-            const list = optionsByGroupId.get(option.groupId) ?? [];
-            list.push({
-              id: option.id,
-              name: option.name,
-              priceDelta: option.priceDelta,
-              isAvailable: option.isAvailable,
-              sortOrder: option.sortOrder,
-            });
-            optionsByGroupId.set(option.groupId, list);
-          }
-        }
-
-        for (const attachment of attachmentRows) {
-          const groups = groupMapByItemId.get(attachment.menuItemId) ?? [];
-          groups.push({
-            id: attachment.group.id,
-            name: attachment.group.name,
-            selectionType: attachment.group.selectionType as ModifierSelectionType,
-            isRequired: attachment.group.isRequired,
-            minSelect: attachment.group.minSelect,
-            maxSelect: attachment.group.maxSelect,
-            sortOrder: attachment.attachSortOrder,
-            options: optionsByGroupId.get(attachment.group.id) ?? [],
-          });
-          groupMapByItemId.set(attachment.menuItemId, groups);
-        }
-      }
+      const groupMapByItemId = await fetchModifierGroupsByItemIds(db, itemIds);
 
       const itemsByCategoryId = new Map<string, GuestMenuItem[]>();
       for (const item of itemRows) {
@@ -411,6 +514,165 @@ export function createPgGuestRepository(db: Database): GuestRepository {
         }
         throw error;
       }
+    },
+
+    async findOrderableMenuItemsByIds(storeId, menuItemIds) {
+      if (menuItemIds.length === 0) {
+        return [];
+      }
+
+      const rows = await db
+        .select({
+          item: menuItems,
+          categoryIsActive: categories.isActive,
+        })
+        .from(menuItems)
+        .innerJoin(categories, eq(menuItems.categoryId, categories.id))
+        .where(and(eq(menuItems.storeId, storeId), inArray(menuItems.id, menuItemIds)));
+
+      const itemIds = rows.map((row) => row.item.id);
+      const groupMapByItemId = await fetchModifierGroupsByItemIds(db, itemIds);
+
+      return rows.map((row) => ({
+        id: row.item.id,
+        name: row.item.name,
+        basePrice: row.item.basePrice,
+        isAvailable: row.item.isAvailable,
+        isActive: row.item.isActive,
+        categoryIsActive: row.categoryIsActive,
+        modifierGroups: groupMapByItemId.get(row.item.id) ?? [],
+      }));
+    },
+
+    async createOrderInTransaction(input) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          return await db.transaction(async (tx) => {
+            const [lockedSession] = await tx
+              .select()
+              .from(tableSessions)
+              .where(eq(tableSessions.id, input.tableSessionId))
+              .for("update");
+
+            if (!lockedSession) {
+              return { ok: false as const, reason: "SESSION_NOT_FOUND" as const };
+            }
+
+            if (lockedSession.status !== "OPEN" && lockedSession.status !== "BILL_REQUESTED") {
+              return { ok: false as const, reason: "SESSION_CLOSED" as const };
+            }
+
+            let activeSessionRow = lockedSession;
+            if (lockedSession.status === "BILL_REQUESTED") {
+              const [reopened] = await tx
+                .update(tableSessions)
+                .set({ status: "OPEN" })
+                .where(eq(tableSessions.id, lockedSession.id))
+                .returning();
+              if (reopened) {
+                activeSessionRow = reopened;
+              }
+            }
+
+            const [maxRow] = await tx
+              .select({
+                maxOrderNumber: sql<number>`coalesce(max(${orders.orderNumber}), 0)`,
+              })
+              .from(orders)
+              .where(eq(orders.tableSessionId, input.tableSessionId));
+
+            const nextOrderNumber = Number(maxRow?.maxOrderNumber ?? 0) + 1;
+
+            const [insertedOrder] = await tx
+              .insert(orders)
+              .values({
+                storeId: input.storeId,
+                tableSessionId: input.tableSessionId,
+                orderNumber: nextOrderNumber,
+                guestDeviceId: input.guestDeviceId,
+                guestName: input.guestName,
+                status: input.status,
+                locationStatus: input.locationStatus,
+                distanceMeters: input.distanceMeters,
+                gpsAccuracyM: input.gpsAccuracyM,
+                note: input.note,
+                confirmedBy: null,
+                confirmedAt: input.confirmedAt,
+              })
+              .returning();
+
+            if (!insertedOrder) {
+              throw new Error("Failed to insert order");
+            }
+
+            const insertedItems = await tx
+              .insert(orderItems)
+              .values(
+                input.items.map((item) => ({
+                  orderId: insertedOrder.id,
+                  menuItemId: item.menuItemId,
+                  itemNameSnapshot: item.itemNameSnapshot,
+                  unitPriceSnapshot: item.unitPriceSnapshot,
+                  modifiersPriceTotal: item.modifiersPriceTotal,
+                  modifiersSnapshot: item.modifiersSnapshot,
+                  quantity: item.quantity,
+                  lineTotal: item.lineTotal,
+                  status: "PENDING" as const,
+                  note: item.note,
+                })),
+              )
+              .returning();
+
+            return {
+              ok: true as const,
+              order: toOrderInfo(insertedOrder, insertedItems.map(toOrderItemInfo)),
+              session: toSessionRecord(activeSessionRow),
+            };
+          });
+        } catch (error) {
+          const pgError = getPgError(error);
+          if (
+            pgError?.code === "23505" &&
+            pgError.constraint === "ux_orders_session_order_number" &&
+            attempt < 2
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      throw new Error("Failed to create order due to concurrent order_number conflict");
+    },
+
+    async listOrdersBySessionId(tableSessionId) {
+      const orderRows = await db
+        .select()
+        .from(orders)
+        .where(eq(orders.tableSessionId, tableSessionId))
+        .orderBy(asc(orders.orderNumber));
+
+      if (orderRows.length === 0) {
+        return [];
+      }
+
+      const orderIds = orderRows.map((row) => row.id);
+      const itemRows = await db
+        .select()
+        .from(orderItems)
+        .where(inArray(orderItems.orderId, orderIds))
+        .orderBy(asc(orderItems.createdAt), asc(orderItems.id));
+
+      const itemsByOrderId = new Map<string, GuestOrderItemInfo[]>();
+      for (const itemRow of itemRows) {
+        const list = itemsByOrderId.get(itemRow.orderId) ?? [];
+        list.push(toOrderItemInfo(itemRow));
+        itemsByOrderId.set(itemRow.orderId, list);
+      }
+
+      return orderRows.map((orderRow) =>
+        toOrderInfo(orderRow, itemsByOrderId.get(orderRow.id) ?? []),
+      );
     },
   };
 }

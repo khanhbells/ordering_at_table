@@ -2,17 +2,28 @@ import { z } from "zod";
 import {
   type LocationStatus,
   type ModifierSelectionType,
+  type ModifierSnapshotItem,
+  type OrderItemStatus,
+  type OrderStatus,
   type ServiceRequestStatus,
   type ServiceRequestType,
   type TableSessionStatus,
   locationStatusSchema,
   modifierSelectionTypeSchema,
+  orderItemStatusSchema,
+  orderStatusSchema,
   serviceRequestStatusSchema,
   serviceRequestTypeSchema,
   tableSessionStatusSchema,
 } from "./constants.js";
 
 export const CALL_STAFF_NOTE_MAX_LENGTH = 300;
+export const ORDER_NOTE_MAX_LENGTH = 300;
+export const ORDER_ITEM_NOTE_MAX_LENGTH = 200;
+export const GUEST_NAME_MAX_LENGTH = 80;
+export const GUEST_DEVICE_ID_MAX_LENGTH = 64;
+export const MAX_CART_ITEM_QUANTITY = 99;
+export const MAX_ORDER_ITEMS_PER_SUBMIT = 50;
 export const GUEST_POLL_INTERVAL_MS = 8_000;
 
 export const GUEST_API_ERROR_CODES = [
@@ -23,6 +34,8 @@ export const GUEST_API_ERROR_CODES = [
   "GEOFENCE_OUT_OF_RANGE",
   "GEOFENCE_GPS_REQUIRED",
   "GEOFENCE_PIN_REQUIRED",
+  "INVALID_MODIFIER_SELECTION",
+  "ITEM_UNAVAILABLE",
   "INTERNAL_ERROR",
 ] as const;
 
@@ -70,6 +83,26 @@ export const callStaffBodySchema = optionalGeoFieldsSchema
   .superRefine(validatePairedCoordinates);
 
 export type CallStaffBody = z.infer<typeof callStaffBodySchema>;
+
+export const createGuestOrderItemSchema = z.object({
+  menuItemId: z.string().uuid(),
+  modifierOptionIds: z.array(z.string().uuid()).max(100).default([]),
+  quantity: z.number().int().min(1).max(MAX_CART_ITEM_QUANTITY),
+  note: z.string().max(ORDER_ITEM_NOTE_MAX_LENGTH).nullish(),
+});
+
+export type CreateGuestOrderItemInput = z.infer<typeof createGuestOrderItemSchema>;
+
+export const createGuestOrderBodySchema = optionalGeoFieldsSchema
+  .extend({
+    items: z.array(createGuestOrderItemSchema).min(1).max(MAX_ORDER_ITEMS_PER_SUBMIT),
+    note: z.string().max(ORDER_NOTE_MAX_LENGTH).nullish(),
+    guestDeviceId: z.string().trim().min(1).max(GUEST_DEVICE_ID_MAX_LENGTH).nullish(),
+    guestName: z.string().max(GUEST_NAME_MAX_LENGTH).nullish(),
+  })
+  .superRefine(validatePairedCoordinates);
+
+export type CreateGuestOrderBody = z.infer<typeof createGuestOrderBodySchema>;
 
 export const guestGeofenceResultSchema = z.object({
   allowed: z.boolean(),
@@ -157,6 +190,47 @@ export interface GuestMenuCategory {
   items: GuestMenuItem[];
 }
 
+export interface GuestOrderItemInfo {
+  id: string;
+  orderId: string;
+  menuItemId: string | null;
+  itemNameSnapshot: string;
+  unitPriceSnapshot: number;
+  modifiersPriceTotal: number;
+  modifiersSnapshot: ModifierSnapshotItem[];
+  quantity: number;
+  lineTotal: number;
+  status: OrderItemStatus;
+  note: string | null;
+  cancelReason: string | null;
+  createdAt: string;
+}
+
+export interface GuestOrderInfo {
+  id: string;
+  tableSessionId: string;
+  orderNumber: number;
+  guestDeviceId: string | null;
+  guestName: string | null;
+  status: OrderStatus;
+  locationStatus: LocationStatus;
+  distanceMeters: number | null;
+  gpsAccuracyM: number | null;
+  note: string | null;
+  confirmedAt: string | null;
+  createdAt: string;
+  items: GuestOrderItemInfo[];
+}
+
+export interface UnavailableOrderItemDetail {
+  type: "MENU_ITEM" | "MODIFIER_OPTION";
+  menuItemId: string;
+  itemName: string | null;
+  modifierOptionId?: string;
+  optionName?: string | null;
+  reason: "NOT_FOUND" | "INACTIVE" | "OUT_OF_STOCK";
+}
+
 export interface OpenTableSessionResponse {
   created: boolean;
   store: GuestStoreInfo;
@@ -174,6 +248,14 @@ export interface GuestMenuResponse {
   session: GuestTableSessionInfo | null;
   activeCallStaffRequest: GuestServiceRequestInfo | null;
   categories: GuestMenuCategory[];
+  orders: GuestOrderInfo[];
+  sessionSubtotalAmount: number;
+}
+
+export interface CreateGuestOrderResponse {
+  order: GuestOrderInfo;
+  session: GuestTableSessionInfo;
+  geofence: GuestGeofenceResult;
 }
 
 export interface CallStaffResponse {
@@ -189,6 +271,121 @@ export interface GuestApiErrorResponse {
     message: string;
     details?: Record<string, unknown>;
   };
+}
+
+export type ModifierSelectionValidationResult =
+  | {
+      valid: true;
+      selectedOptions: Array<{ group: GuestModifierGroup; option: GuestModifierOption }>;
+    }
+  | {
+      valid: false;
+      message: string;
+      groupId?: string;
+      groupName?: string;
+      optionId?: string;
+    };
+
+/**
+ * Validates selected modifierOptionIds against a menu item's modifierGroups rules
+ * (unknown IDs, duplicates, SINGLE constraint, isRequired, minSelect, maxSelect).
+ * Returns selected options ordered deterministically by group and option order.
+ */
+export function validateModifierGroupSelections(
+  modifierGroups: GuestModifierGroup[],
+  selectedOptionIds: readonly string[],
+): ModifierSelectionValidationResult {
+  const uniqueIds = new Set<string>();
+  for (const optionId of selectedOptionIds) {
+    if (uniqueIds.has(optionId)) {
+      return {
+        valid: false,
+        message: "Tùy chọn bị trùng lặp trong cùng một món.",
+        optionId,
+      };
+    }
+    uniqueIds.add(optionId);
+  }
+
+  const knownOptionIds = new Set<string>();
+  for (const group of modifierGroups) {
+    for (const option of group.options) {
+      knownOptionIds.add(option.id);
+    }
+  }
+
+  for (const optionId of uniqueIds) {
+    if (!knownOptionIds.has(optionId)) {
+      return {
+        valid: false,
+        message: "Tùy chọn không thuộc danh sách tùy chọn của món này.",
+        optionId,
+      };
+    }
+  }
+
+  const selectedOptions: Array<{ group: GuestModifierGroup; option: GuestModifierOption }> = [];
+
+  for (const group of modifierGroups) {
+    const matched = group.options.filter((option) => uniqueIds.has(option.id));
+    if (group.selectionType === "SINGLE" && matched.length > 1) {
+      return {
+        valid: false,
+        message: `Nhóm "${group.name}" chỉ được chọn tối đa 1 tùy chọn.`,
+        groupId: group.id,
+        groupName: group.name,
+      };
+    }
+
+    const effectiveMin = Math.max(group.minSelect, group.isRequired ? 1 : 0);
+    if (matched.length < effectiveMin) {
+      return {
+        valid: false,
+        message: `Nhóm "${group.name}" yêu cầu chọn ít nhất ${effectiveMin} tùy chọn.`,
+        groupId: group.id,
+        groupName: group.name,
+      };
+    }
+
+    if (matched.length > group.maxSelect) {
+      return {
+        valid: false,
+        message: `Nhóm "${group.name}" chỉ được chọn tối đa ${group.maxSelect} tùy chọn.`,
+        groupId: group.id,
+        groupName: group.name,
+      };
+    }
+
+    for (const option of matched) {
+      selectedOptions.push({ group, option });
+    }
+  }
+
+  return { valid: true, selectedOptions };
+}
+
+/**
+ * Computes the running subtotal (integer VND) across all active rounds and non-cancelled items.
+ */
+export function calculateSessionSubtotalAmount(
+  orders: ReadonlyArray<{
+    status: OrderStatus;
+    items: ReadonlyArray<{ status: OrderItemStatus; lineTotal: number }>;
+  }>,
+): number {
+  let subtotal = 0;
+  for (const order of orders) {
+    if (order.status === "REJECTED" || order.status === "CANCELLED") {
+      continue;
+    }
+    for (const item of order.items) {
+      if (item.status === "CANCELLED") {
+        continue;
+      }
+      subtotal += item.lineTotal;
+    }
+  }
+  return subtotal;
 }
 
 // Re-export schemas for consumers verifying response payloads
@@ -208,5 +405,7 @@ export const guestServiceRequestInfoSchema = z.object({
   createdAt: z.string(),
 });
 
+export const guestOrderStatusSchema = orderStatusSchema;
+export const guestOrderItemStatusSchema = orderItemStatusSchema;
 export const guestModifierSelectionSchema = modifierSelectionTypeSchema;
 export type GuestLocationStatus = LocationStatus;

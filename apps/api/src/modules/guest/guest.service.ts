@@ -1,17 +1,25 @@
 import {
   type CallStaffBody,
   type CallStaffResponse,
+  type CreateGuestOrderBody,
+  type CreateGuestOrderResponse,
   type GuestApiErrorCode,
   type GuestGeofenceResult,
   type GuestMenuResponse,
   type GuestStoreInfo,
   type GuestTableInfo,
   type GuestTableSessionInfo,
+  type ModifierSnapshotItem,
   type OpenTableSessionBody,
   type OpenTableSessionResponse,
+  type OrderStatus,
+  type UnavailableOrderItemDetail,
+  calculateSessionSubtotalAmount,
   evaluateGeofence,
+  validateModifierGroupSelections,
 } from "@ordering-at-table/shared";
 import type {
+  CreateOrderItemRecordInput,
   GuestRepository,
   GuestSessionRecord,
   StoreGeofenceConfig,
@@ -64,6 +72,24 @@ function toPublicSession(session: GuestSessionRecord): GuestTableSessionInfo {
     status: session.status,
     openedAt: session.openedAt,
   };
+}
+
+function normalizeOptionalText(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+function appendUniqueUnavailableItem(
+  list: UnavailableOrderItemDetail[],
+  seenKeys: Set<string>,
+  detail: UnavailableOrderItemDetail,
+): void {
+  const key = `${detail.type}:${detail.menuItemId}:${detail.modifierOptionId ?? ""}`;
+  if (seenKeys.has(key)) {
+    return;
+  }
+  seenKeys.add(key);
+  list.push(detail);
 }
 
 function checkGeofenceOrThrow(
@@ -182,9 +208,14 @@ export function createGuestService(repository: GuestRepository) {
         repository.getMenuByStoreId(context.store.id),
       ]);
 
-      const activeCallStaffRequest = session
-        ? await repository.findActiveCallStaffRequest(session.id)
-        : null;
+      const [activeCallStaffRequest, orders] = session
+        ? await Promise.all([
+            repository.findActiveCallStaffRequest(session.id),
+            repository.listOrdersBySessionId(session.id),
+          ])
+        : [null, []];
+
+      const sessionSubtotalAmount = calculateSessionSubtotalAmount(orders);
 
       return {
         store: toPublicStore(context.store),
@@ -193,6 +224,8 @@ export function createGuestService(repository: GuestRepository) {
         session: session ? toPublicSession(session) : null,
         activeCallStaffRequest,
         categories,
+        orders,
+        sessionSubtotalAmount,
       };
     },
 
@@ -216,19 +249,186 @@ export function createGuestService(repository: GuestRepository) {
 
       const geofence = checkGeofenceOrThrow(context.store, input, context.session.sessionPin);
 
-      const trimmedNote = input.note?.trim();
-      const normalizedNote = trimmedNote && trimmedNote.length > 0 ? trimmedNote : null;
-
       const { created, request } = await repository.createOrGetOpenCallStaffRequest({
         storeId: context.store.id,
         tableSessionId: context.session.id,
-        note: normalizedNote,
+        note: normalizeOptionalText(input.note),
       });
 
       return {
         created,
         alreadyOpen: !created,
         request,
+        geofence,
+      };
+    },
+
+    async submitOrder(
+      sessionId: string,
+      input: CreateGuestOrderBody,
+    ): Promise<CreateGuestOrderResponse> {
+      const context = await repository.findSessionContextById(sessionId);
+      if (!context) {
+        throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
+      }
+
+      if (!context.table.isActive) {
+        throw new GuestAppError(404, "TABLE_NOT_FOUND", "Bàn hiện đang tạm ngưng phục vụ.");
+      }
+
+      if (context.session.status !== "OPEN" && context.session.status !== "BILL_REQUESTED") {
+        throw new GuestAppError(
+          409,
+          "SESSION_CLOSED",
+          "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
+        );
+      }
+
+      const geofence = checkGeofenceOrThrow(context.store, input, context.session.sessionPin);
+
+      const uniqueMenuItemIds = Array.from(new Set(input.items.map((item) => item.menuItemId)));
+      const dbItems = await repository.findOrderableMenuItemsByIds(
+        context.store.id,
+        uniqueMenuItemIds,
+      );
+      const dbItemMap = new Map(dbItems.map((item) => [item.id, item]));
+
+      const unavailableItems: UnavailableOrderItemDetail[] = [];
+      const seenUnavailableKeys = new Set<string>();
+      const preparedItems: CreateOrderItemRecordInput[] = [];
+
+      for (const itemInput of input.items) {
+        const dbItem = dbItemMap.get(itemInput.menuItemId);
+        if (!dbItem) {
+          appendUniqueUnavailableItem(unavailableItems, seenUnavailableKeys, {
+            type: "MENU_ITEM",
+            menuItemId: itemInput.menuItemId,
+            itemName: null,
+            reason: "NOT_FOUND",
+          });
+          continue;
+        }
+
+        if (!dbItem.isActive || !dbItem.categoryIsActive) {
+          appendUniqueUnavailableItem(unavailableItems, seenUnavailableKeys, {
+            type: "MENU_ITEM",
+            menuItemId: dbItem.id,
+            itemName: dbItem.name,
+            reason: "INACTIVE",
+          });
+          continue;
+        }
+
+        if (!dbItem.isAvailable) {
+          appendUniqueUnavailableItem(unavailableItems, seenUnavailableKeys, {
+            type: "MENU_ITEM",
+            menuItemId: dbItem.id,
+            itemName: dbItem.name,
+            reason: "OUT_OF_STOCK",
+          });
+          continue;
+        }
+
+        const selectionResult = validateModifierGroupSelections(
+          dbItem.modifierGroups,
+          itemInput.modifierOptionIds,
+        );
+        if (!selectionResult.valid) {
+          throw new GuestAppError(400, "INVALID_MODIFIER_SELECTION", selectionResult.message, {
+            menuItemId: dbItem.id,
+            itemName: dbItem.name,
+            ...(selectionResult.groupId ? { groupId: selectionResult.groupId } : {}),
+            ...(selectionResult.groupName ? { groupName: selectionResult.groupName } : {}),
+            ...(selectionResult.optionId ? { optionId: selectionResult.optionId } : {}),
+          });
+        }
+
+        let hasUnavailableOption = false;
+        for (const { option } of selectionResult.selectedOptions) {
+          if (!option.isAvailable) {
+            hasUnavailableOption = true;
+            appendUniqueUnavailableItem(unavailableItems, seenUnavailableKeys, {
+              type: "MODIFIER_OPTION",
+              menuItemId: dbItem.id,
+              itemName: dbItem.name,
+              modifierOptionId: option.id,
+              optionName: option.name,
+              reason: "OUT_OF_STOCK",
+            });
+          }
+        }
+
+        if (hasUnavailableOption) {
+          continue;
+        }
+
+        const modifiersSnapshot: ModifierSnapshotItem[] = selectionResult.selectedOptions.map(
+          ({ group, option }) => ({
+            group: group.name,
+            option: option.name,
+            price_delta: option.priceDelta,
+          }),
+        );
+        const modifiersPriceTotal = selectionResult.selectedOptions.reduce(
+          (sum, { option }) => sum + option.priceDelta,
+          0,
+        );
+        const unitPriceSnapshot = dbItem.basePrice;
+        const lineTotal = (unitPriceSnapshot + modifiersPriceTotal) * itemInput.quantity;
+
+        preparedItems.push({
+          menuItemId: dbItem.id,
+          itemNameSnapshot: dbItem.name,
+          unitPriceSnapshot,
+          modifiersPriceTotal,
+          modifiersSnapshot,
+          quantity: itemInput.quantity,
+          lineTotal,
+          note: normalizeOptionalText(itemInput.note),
+        });
+      }
+
+      if (unavailableItems.length > 0) {
+        throw new GuestAppError(
+          409,
+          "ITEM_UNAVAILABLE",
+          "Một số món hoặc tùy chọn trong giỏ hiện đã hết hoặc ngừng phục vụ.",
+          { unavailableItems },
+        );
+      }
+
+      const autoConfirm = context.store.autoConfirmOrder && !geofence.requiresStaffConfirm;
+      const orderStatus: OrderStatus = autoConfirm ? "CONFIRMED" : "PENDING";
+      const confirmedAt = autoConfirm ? new Date() : null;
+
+      const txResult = await repository.createOrderInTransaction({
+        storeId: context.store.id,
+        tableSessionId: context.session.id,
+        guestDeviceId: normalizeOptionalText(input.guestDeviceId),
+        guestName: normalizeOptionalText(input.guestName),
+        status: orderStatus,
+        locationStatus: geofence.locationStatus,
+        distanceMeters: geofence.distanceMeters,
+        gpsAccuracyM: input.accuracyMeters ?? null,
+        note: normalizeOptionalText(input.note),
+        confirmedAt,
+        items: preparedItems,
+      });
+
+      if (!txResult.ok) {
+        if (txResult.reason === "SESSION_NOT_FOUND") {
+          throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
+        }
+        throw new GuestAppError(
+          409,
+          "SESSION_CLOSED",
+          "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
+        );
+      }
+
+      return {
+        order: txResult.order,
+        session: toPublicSession(txResult.session),
         geofence,
       };
     },

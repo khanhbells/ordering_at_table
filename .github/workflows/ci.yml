@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Lint, Typecheck, Arch, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable Corepack (pnpm)
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run full quality gate
+        run: pnpm check:all
+
+  db-schema-and-seed:
+    name: PostgreSQL 16 Schema & Idempotent Seed
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: oat_user
+          POSTGRES_PASSWORD: oat_dev_password
+          POSTGRES_DB: ordering_at_table
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U oat_user -d ordering_at_table"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgresql://oat_user:oat_dev_password@localhost:5432/ordering_at_table
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable Corepack (pnpm)
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Push Drizzle schema to PostgreSQL 16
+        run: pnpm --filter @ordering-at-table/api db:push --force
+
+      - name: Run seed twice to verify idempotency
+        run: |
+          pnpm --filter @ordering-at-table/api db:seed
+          pnpm --filter @ordering-at-table/api db:seed

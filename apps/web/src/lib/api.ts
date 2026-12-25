@@ -1,6 +1,8 @@
 import type {
   CallStaffBody,
   CallStaffResponse,
+  CreateGuestOrderBody,
+  CreateGuestOrderResponse,
   GuestApiErrorCode,
   GuestApiErrorResponse,
   GuestMenuResponse,
@@ -79,6 +81,19 @@ export function requestCallStaff(
 ): Promise<CallStaffResponse> {
   return requestJson<CallStaffResponse>(
     `/api/public/sessions/${encodeURIComponent(sessionId)}/call-staff`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function submitGuestOrder(
+  sessionId: string,
+  body: CreateGuestOrderBody,
+): Promise<CreateGuestOrderResponse> {
+  return requestJson<CreateGuestOrderResponse>(
+    `/api/public/sessions/${encodeURIComponent(sessionId)}/orders`,
     {
       method: "POST",
       body: JSON.stringify(body),
