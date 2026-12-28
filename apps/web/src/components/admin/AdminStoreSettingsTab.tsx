@@ -1,12 +1,28 @@
-import {
-  type AdminStoreSettingsInfo,
-  GEOFENCE_FALLBACK_MODES,
-  type GeofenceFallbackMode,
-  MAX_GEOFENCE_RADIUS_M,
-  MIN_GEOFENCE_RADIUS_M,
-} from "@ordering-at-table/shared";
-import { type FormEvent, useEffect, useState } from "react";
+/**
+ * Responsibility:
+ *   Top-level container for the Admin "Store Settings" tab (`PATCH /api/admin/store-settings`).
+ *   Owns draft form state, client-side validation orchestration, submission lifecycle, and
+ *   parent-to-child UI signals across all three settings cards.
+ *
+ * Data / Control Flow:
+ *   1. `AdminPage` passes the latest server `store` snapshot down as a prop.
+ *   2. User edits profile fields, interacts with the geofencing map/radius/manual inputs, or
+ *      adjusts VAT/VietQR settings -> updates local draft `form` state (nothing is saved yet).
+ *   3. On form submit -> `validateAndBuildStoreSettingsPayload(form)` validates all cross-field
+ *      rules (lat/lng pair, geofence radius, tax bps, VietQR pair) -> if valid, sends `PATCH`
+ *      and propagates the server-returned `store` back to `AdminPage` via `onUpdated`.
+ *
+ * Key Invariants / Edge Cases:
+ *   - `store.slug` is strictly read-only and never submitted in the PATCH payload.
+ *   - Coordinate updates from the map (`patchCoordinates`) mutate latitude & longitude atomically
+ *     and never overwrite the human-readable `form.address` field.
+ *   - If submit validation fails specifically on coordinates while the manual panel is collapsed,
+ *     `manualExpandSignal` is incremented to auto-open the panel so the admin sees the invalid fields.
+ */
+import type { AdminStoreSettingsInfo } from "@ordering-at-table/shared";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { AdminApiClientError, updateAdminStoreSettings } from "../../lib/adminApi.js";
+import { AdminStoreGeofenceSection } from "./AdminStoreGeofenceSection.js";
 import { AdminStoreTaxVietQrSection } from "./AdminStoreTaxVietQrSection.js";
 import {
   type StoreSettingsFormState,
@@ -23,12 +39,12 @@ interface AdminStoreSettingsTabProps {
   onForbiddenError: () => void;
 }
 
-const FALLBACK_MODE_LABELS: Record<GeofenceFallbackMode, string> = {
-  REQUIRE_STAFF_CONFIRM: "REQUIRE_STAFF_CONFIRM — Cho đặt nhưng chờ nhân viên duyệt",
-  PIN_BYPASS: "PIN_BYPASS — Nhập mã PIN bàn để bỏ qua kiểm tra GPS",
-  BLOCK: "BLOCK — Chặn hoàn toàn nếu thiết bị không có GPS",
-};
-
+/**
+ * Coordinates the editable store settings form across three dedicated UI sections:
+ *   1. Store profile (name, read-only slug, address, phone)
+ *   2. Order auto-confirmation & interactive geofencing (`AdminStoreGeofenceSection`)
+ *   3. VAT tax rate & VietQR bank transfer configuration (`AdminStoreTaxVietQrSection`)
+ */
 export function AdminStoreSettingsTab({
   token,
   store,
@@ -37,39 +53,71 @@ export function AdminStoreSettingsTab({
   onAuthError,
   onForbiddenError,
 }: AdminStoreSettingsTabProps) {
+  // Local editable draft initialized from the latest server snapshot; changes stay local until submit.
   const [form, setForm] = useState<StoreSettingsFormState>(() =>
     createStoreSettingsFormState(store),
   );
+  // Top-level form error banner for both client-side validation failures and API 4xx/network errors.
   const [formError, setFormError] = useState<string | null>(null);
+  // Monotonic counter signal sent to AdminStoreGeofenceSection to force-expand the collapsible
+  // manual coordinate panel when submit validation fails on lat/lng fields.
+  const [manualExpandSignal, setManualExpandSignal] = useState(0);
+  // Disables the submit button during an in-flight PATCH request to prevent duplicate submissions.
   const [submitting, setSubmitting] = useState(false);
 
+  // Re-initialize local draft whenever AdminPage fetches a fresh `store` snapshot (e.g., manual
+  // refresh button or after a successful save returns normalized server values).
   useEffect(() => {
     setForm(createStoreSettingsFormState(store));
   }, [store]);
 
-  const patchForm = <K extends keyof StoreSettingsFormState>(
-    key: K,
-    value: StoreSettingsFormState[K],
-  ) => {
-    setForm((prev) => ({ ...prev, [key]: value }));
-  };
+  /** Updates a single form field by key while keeping sibling fields untouched. */
+  const patchForm = useCallback(
+    <K extends keyof StoreSettingsFormState>(key: K, value: StoreSettingsFormState[K]) => {
+      setForm((prev) => ({ ...prev, [key]: value }));
+    },
+    [],
+  );
 
+  /**
+   * Atomically updates both coordinate draft strings in one state transition.
+   * Used by map click/drag and the "Clear Coordinates" action; intentionally never alters `address`.
+   */
+  const patchCoordinates = useCallback((latitude: string, longitude: string) => {
+    setForm((prev) => ({ ...prev, latitude, longitude }));
+  }, []);
+
+  /**
+   * Executes the full save pipeline for store settings:
+   *   Step 1: Run pure client-side validation & build the normalized PATCH payload.
+   *   Step 2: If coordinate validation failed, signal the geofence section to expand manual inputs.
+   *   Step 3: Persist via PATCH /api/admin/store-settings and sync the authoritative server snapshot.
+   *   Step 4: Route 401/403 auth errors to AdminPage guards; surface all other errors inline.
+   */
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     setFormError(null);
 
+    // Step 1: Validate all cross-field invariants (lat/lng pair, geofence toggle, tax bps, VietQR pair).
     const validated = validateAndBuildStoreSettingsPayload(form);
     if (!validated.ok) {
       setFormError(validated.error);
+      // Step 2: Reveal the collapsible manual coordinate panel if the error is about coordinates,
+      // so the admin immediately sees which input is incomplete or out of range.
+      if (validated.errorField === "coordinates") {
+        setManualExpandSignal((prev) => prev + 1);
+      }
       return;
     }
 
+    // Step 3: Submit the validated payload to the backend and sync AdminPage state on success.
     setSubmitting(true);
     try {
       const response = await updateAdminStoreSettings(token, validated.payload);
       onUpdated(response.store);
       onSuccess("Đã lưu cấu hình quán thành công.");
     } catch (error) {
+      // Step 4: Distinguish expired session (401) & non-admin role (403) from form/network errors.
       if (error instanceof AdminApiClientError) {
         if (error.status === 401) {
           onAuthError();
@@ -162,105 +210,12 @@ export function AdminStoreSettingsTab({
         </div>
       </section>
 
-      <section className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
-        <h2 className="text-base font-bold text-stone-900">Duyệt đơn & Geofencing</h2>
-
-        <div className="space-y-2.5">
-          <label className="flex items-start gap-2.5 text-sm text-stone-800">
-            <input
-              type="checkbox"
-              checked={form.autoConfirmOrder}
-              onChange={(event) => patchForm("autoConfirmOrder", event.target.checked)}
-              className="mt-0.5 h-4 w-4 accent-amber-600"
-            />
-            <span>
-              <strong>Tự động duyệt đơn (autoConfirmOrder):</strong> Đơn khách đạt GPS sẽ tự chuyển
-              sang trạng thái đã nhận (CONFIRMED) để bếp làm ngay.
-            </span>
-          </label>
-
-          <label className="flex items-start gap-2.5 text-sm text-stone-800">
-            <input
-              type="checkbox"
-              checked={form.geofenceEnabled}
-              onChange={(event) => patchForm("geofenceEnabled", event.target.checked)}
-              className="mt-0.5 h-4 w-4 accent-amber-600"
-            />
-            <span>
-              <strong>Bật kiểm tra bán kính quán (Geofencing):</strong> Yêu cầu thiết lập đủ vĩ độ &
-              kinh độ bên dưới.
-            </span>
-          </label>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-          <div className="space-y-1">
-            <label htmlFor="store-lat" className="text-xs font-semibold text-stone-700">
-              Vĩ độ (latitude, -90..90)
-            </label>
-            <input
-              id="store-lat"
-              type="text"
-              inputMode="decimal"
-              placeholder="10.776900"
-              value={form.latitude}
-              onChange={(event) => patchForm("latitude", event.target.value)}
-              className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm outline-none focus:border-amber-600"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label htmlFor="store-lng" className="text-xs font-semibold text-stone-700">
-              Kinh độ (longitude, -180..180)
-            </label>
-            <input
-              id="store-lng"
-              type="text"
-              inputMode="decimal"
-              placeholder="106.700900"
-              value={form.longitude}
-              onChange={(event) => patchForm("longitude", event.target.value)}
-              className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm outline-none focus:border-amber-600"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label htmlFor="store-radius" className="text-xs font-semibold text-stone-700">
-              Bán kính hợp lệ (mét, {MIN_GEOFENCE_RADIUS_M}..{MAX_GEOFENCE_RADIUS_M})
-            </label>
-            <input
-              id="store-radius"
-              type="number"
-              min={MIN_GEOFENCE_RADIUS_M}
-              max={MAX_GEOFENCE_RADIUS_M}
-              step={1}
-              value={form.geofenceRadiusM}
-              onChange={(event) => patchForm("geofenceRadiusM", event.target.value)}
-              className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm outline-none focus:border-amber-600"
-            />
-          </div>
-        </div>
-
-        <div className="space-y-1">
-          <label htmlFor="store-fallback" className="text-xs font-semibold text-stone-700">
-            Chế độ dự phòng khi khách không có GPS
-          </label>
-          <select
-            id="store-fallback"
-            value={form.geofenceFallbackMode}
-            onChange={(event) =>
-              patchForm("geofenceFallbackMode", event.target.value as GeofenceFallbackMode)
-            }
-            className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none focus:border-amber-600"
-          >
-            {GEOFENCE_FALLBACK_MODES.map((mode) => (
-              <option key={mode} value={mode}>
-                {FALLBACK_MODE_LABELS[mode]}
-              </option>
-            ))}
-          </select>
-        </div>
-      </section>
+      <AdminStoreGeofenceSection
+        form={form}
+        onPatch={patchForm}
+        onPatchCoordinates={patchCoordinates}
+        manualExpandSignal={manualExpandSignal}
+      />
 
       <AdminStoreTaxVietQrSection form={form} onPatch={patchForm} />
 

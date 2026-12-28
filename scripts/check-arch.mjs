@@ -27,6 +27,49 @@ const SCAN_ROOTS = ["packages/shared/src", "apps/api/src", "apps/web/src"];
 export const MAX_PRODUCTION_FILE_LINES = 500;
 
 /**
+ * Counts effective source lines of code (SLOC) by excluding blank lines and
+ * comment-only lines (`//`, `/* ... *\/`, `*`, `{/* ... *\/}`).
+ * This ensures writing thorough English flow/intent comments is never penalized
+ * by the ARCH-06 anti-God-file budget.
+ */
+export function countEffectiveCodeLines(content) {
+  const lines = content.split("\n");
+  let codeLines = 0;
+  let inBlockComment = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (trimmed.includes("*/")) {
+        inBlockComment = false;
+      }
+      continue;
+    }
+
+    // Single-line JS/TS or JSX comment
+    if (trimmed.startsWith("//") || /^\{\/\*.*\*\/\}$/.test(trimmed)) {
+      continue;
+    }
+
+    // Multi-line block or JSDoc comment start
+    if (trimmed.startsWith("/*") || trimmed.startsWith("{/*")) {
+      if (!trimmed.includes("*/")) {
+        inBlockComment = true;
+      }
+      continue;
+    }
+
+    codeLines += 1;
+  }
+
+  return codeLines;
+}
+
+/**
  * Ratchet ceiling for legacy oversized files (cleared in SPEC-006; zero exceptions allowed).
  * Every production file must stay <= MAX_PRODUCTION_FILE_LINES (500).
  */
@@ -190,17 +233,17 @@ function checkHygieneAndMaintainability(normalized, content, imports) {
     });
   }
 
-  // ARCH-06: Production file line budget (<= 500 lines, or frozen legacy ratchet ceiling)
-  const lineCount = content.split("\n").length;
+  // ARCH-06: Production file effective code budget (<= 500 SLOC, excluding blank/comment lines)
+  const codeLineCount = countEffectiveCodeLines(content);
   const ratchetLimit = LEGACY_FILE_LINE_RATCHET[normalized];
   const allowedLines = ratchetLimit ?? MAX_PRODUCTION_FILE_LINES;
-  if (lineCount > allowedLines) {
+  if (codeLineCount > allowedLines) {
     violations.push({
       file: normalized,
       rule: "ARCH-06",
       message: ratchetLimit
-        ? `File legacy đã vượt trần Ratchet (${lineCount} > ${ratchetLimit} dòng). Bắt buộc tách sub-module/sub-component trước khi thêm code!`
-        : `File production vượt ngân sách ${MAX_PRODUCTION_FILE_LINES} dòng (${lineCount} dòng). Hãy tách nhỏ theo docs/patterns.md.`,
+        ? `File legacy đã vượt trần Ratchet (${codeLineCount} > ${ratchetLimit} SLOC). Bắt buộc tách sub-module/sub-component trước khi thêm code!`
+        : `File production vượt ngân sách ${MAX_PRODUCTION_FILE_LINES} dòng code thực (${codeLineCount} SLOC, không tính comment). Hãy tách nhỏ theo docs/patterns.md.`,
     });
   }
 

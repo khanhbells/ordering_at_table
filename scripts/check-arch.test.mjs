@@ -5,32 +5,43 @@ import {
   LEGACY_FILE_LINE_RATCHET,
   MAX_PRODUCTION_FILE_LINES,
   checkFileContent,
+  countEffectiveCodeLines,
   detectCircularDependencies,
 } from "./check-arch.mjs";
 
 describe("check-arch.mjs maintainability rules (ARCH-06..08)", () => {
-  it("ARCH-06 enforces <= 500 lines for all production files with zero legacy ratchets", () => {
+  it("ARCH-06 enforces <= 500 effective code lines (SLOC) while allowing rich English comments", () => {
     assert.deepEqual(LEGACY_FILE_LINE_RATCHET, {});
 
-    const atLimit = Array.from({ length: MAX_PRODUCTION_FILE_LINES }, () => "// ok").join("\n");
-    const overLimit = Array.from({ length: MAX_PRODUCTION_FILE_LINES + 1 }, () => "// x").join(
-      "\n",
-    );
+    const atLimitCode = Array.from(
+      { length: MAX_PRODUCTION_FILE_LINES },
+      (_, idx) => `const line${idx} = ${idx};`,
+    ).join("\n");
+    const richComments = Array.from(
+      { length: 200 },
+      (_, idx) => `// Detailed English flow explanation line ${idx}`,
+    ).join("\n");
+    const overLimitCode = Array.from(
+      { length: MAX_PRODUCTION_FILE_LINES + 1 },
+      (_, idx) => `const line${idx} = ${idx};`,
+    ).join("\n");
 
+    assert.equal(countEffectiveCodeLines(`${richComments}\n${atLimitCode}`), 500);
     assert.equal(
-      checkFileContent("apps/web/src/pages/GuestTablePage.tsx", atLimit).some(
-        (v) => v.rule === "ARCH-06",
-      ),
+      checkFileContent(
+        "apps/web/src/pages/GuestTablePage.tsx",
+        `${richComments}\n${atLimitCode}`,
+      ).some((v) => v.rule === "ARCH-06"),
       false,
     );
     assert.equal(
-      checkFileContent("apps/web/src/pages/GuestTablePage.tsx", overLimit).some(
+      checkFileContent("apps/web/src/pages/GuestTablePage.tsx", overLimitCode).some(
         (v) => v.rule === "ARCH-06",
       ),
       true,
     );
     assert.equal(
-      checkFileContent("apps/web/src/components/NewGodForm.tsx", overLimit).some(
+      checkFileContent("apps/web/src/components/NewGodForm.tsx", overLimitCode).some(
         (v) => v.rule === "ARCH-06",
       ),
       true,

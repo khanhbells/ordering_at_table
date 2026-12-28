@@ -1,3 +1,8 @@
+/**
+ * Pure form state builders and validators for Admin Store Settings.
+ * Enforces store coordinate invariants (both present or both null; required when geofencing
+ * is enabled), radius bounds, integer VAT basis points, and VietQR field formats.
+ */
 import {
   type AdminStoreSettingsInfo,
   type GeofenceFallbackMode,
@@ -11,6 +16,12 @@ import {
   taxBpsToPercentString,
   taxPercentToBps,
 } from "../../lib/adminView.js";
+
+export type StoreSettingsErrorField = "coordinates";
+
+export type StoreSettingsValidationResult =
+  | { ok: true; payload: UpdateStoreSettingsBody }
+  | { ok: false; error: string; errorField?: StoreSettingsErrorField };
 
 export interface StoreSettingsFormState {
   name: string;
@@ -28,6 +39,9 @@ export interface StoreSettingsFormState {
   vietqrAccountName: string;
 }
 
+/**
+ * Maps server store settings DTO into editable form strings.
+ */
 export function createStoreSettingsFormState(
   store: AdminStoreSettingsInfo,
 ): StoreSettingsFormState {
@@ -52,22 +66,29 @@ function validateGeofenceCoordinates(
   latitude: string,
   longitude: string,
   geofenceEnabled: boolean,
-): { ok: true; lat: number | null; lng: number | null } | { ok: false; error: string } {
+):
+  | { ok: true; lat: number | null; lng: number | null }
+  | { ok: false; error: string; errorField: "coordinates" } {
   const latParsed = parseOptionalCoordinate(latitude, "latitude");
   if (!latParsed.valid) {
-    return { ok: false, error: latParsed.message };
+    return { ok: false, error: latParsed.message, errorField: "coordinates" };
   }
   const lngParsed = parseOptionalCoordinate(longitude, "longitude");
   if (!lngParsed.valid) {
-    return { ok: false, error: lngParsed.message };
+    return { ok: false, error: lngParsed.message, errorField: "coordinates" };
   }
   if ((latParsed.value === null) !== (lngParsed.value === null)) {
-    return { ok: false, error: "Vĩ độ và kinh độ phải cùng có giá trị hoặc cùng để trống." };
+    return {
+      ok: false,
+      error: "Vĩ độ và kinh độ phải cùng có giá trị hoặc cùng để trống.",
+      errorField: "coordinates",
+    };
   }
   if (geofenceEnabled && (latParsed.value === null || lngParsed.value === null)) {
     return {
       ok: false,
       error: "Không thể bật Geofencing khi quán chưa có tọa độ (latitude/longitude).",
+      errorField: "coordinates",
     };
   }
   return { ok: true, lat: latParsed.value, lng: lngParsed.value };
@@ -111,9 +132,13 @@ function validateVietQrFields(
   };
 }
 
+/**
+ * Validates all store settings form fields and builds the PATCH /api/admin/store-settings payload.
+ * Tags coordinate failures with `errorField: "coordinates"` so the UI can auto-expand manual inputs.
+ */
 export function validateAndBuildStoreSettingsPayload(
   form: StoreSettingsFormState,
-): { ok: true; payload: UpdateStoreSettingsBody } | { ok: false; error: string } {
+): StoreSettingsValidationResult {
   const trimmedName = form.name.trim();
   if (trimmedName.length === 0 || trimmedName.length > 150) {
     return { ok: false, error: "Tên quán phải từ 1 đến 150 ký tự." };
