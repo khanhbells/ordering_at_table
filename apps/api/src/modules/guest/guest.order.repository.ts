@@ -1,11 +1,34 @@
-import type {
-  GuestOrderInfo,
-  GuestOrderItemInfo,
-  LocationStatus,
-  OrderItemStatus,
-  OrderStatus,
+/**
+ * PostgreSQL Guest Order Repository (Transactional Order Creation & Listing).
+ *
+ * Responsibility:
+ * - Persists new guest orders + immutable `order_items` snapshots atomically inside a
+ *   `table_sessions` row-locked transaction (`FOR UPDATE`).
+ * - Enforces the per-session `MAX_PENDING_ORDERS_PER_SESSION` cap under the row lock to
+ *   prevent concurrent spam from flooding kitchen boards.
+ *
+ * Flow:
+ * - `createOrderInTransaction` -> retry loop on `ux_orders_session_order_number`
+ *   -> `executeCreateOrderTx` (`FOR UPDATE` -> status check -> PENDING cap check
+ *      -> reopen `BILL_REQUESTED` -> next order_number -> insert order & items).
+ *
+ * Key Invariants / Edge Cases:
+ * - The `PENDING` cap check runs AFTER `FOR UPDATE` (serializing concurrent submissions on
+ *   the same table) and BEFORE `reopenBillRequestedSession` so rejected requests NEVER
+ *   silently revert a `BILL_REQUESTED` session back to `OPEN`.
+ * - The cap applies ONLY when `input.status === "PENDING"`, so GPS-verified orders when
+ *   `auto_confirm_order = true` (`CONFIRMED`) cannot be blocked by prior unverified `PENDING` spam.
+ */
+
+import {
+  type GuestOrderInfo,
+  type GuestOrderItemInfo,
+  type LocationStatus,
+  MAX_PENDING_ORDERS_PER_SESSION,
+  type OrderItemStatus,
+  type OrderStatus,
 } from "@ordering-at-table/shared";
-import { asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { Database } from "../../db/client.js";
 import { orderItems, orders, tableSessions } from "../../db/schema.js";
 import { isPgUniqueViolation } from "../../lib/pgError.js";
@@ -73,6 +96,7 @@ async function executeCreateOrderTx(
   tx: PgTransaction,
   input: CreateOrderTransactionInput,
 ): Promise<CreateOrderTransactionResult> {
+  // Step 1: Acquire an exclusive row lock on `table_sessions` to serialize concurrent order writes.
   const [lockedSession] = await tx
     .select()
     .from(tableSessions)
@@ -87,8 +111,29 @@ async function executeCreateOrderTx(
     return { ok: false, reason: "SESSION_CLOSED" };
   }
 
+  // Step 2: Enforce atomic PENDING cap BEFORE reopening BILL_REQUESTED so rejected spam
+  // never mutates session state and auto-confirmed (CONFIRMED) orders remain unaffected.
+  if (input.status === "PENDING") {
+    const [pendingRow] = await tx
+      .select({
+        pendingCount: sql<number>`count(*)::int`,
+      })
+      .from(orders)
+      .where(and(eq(orders.tableSessionId, input.tableSessionId), eq(orders.status, "PENDING")));
+
+    if (Number(pendingRow?.pendingCount ?? 0) >= MAX_PENDING_ORDERS_PER_SESSION) {
+      return {
+        ok: false,
+        reason: "TOO_MANY_PENDING_ORDERS",
+        maxPendingOrders: MAX_PENDING_ORDERS_PER_SESSION,
+      };
+    }
+  }
+
+  // Step 3: Reopen BILL_REQUESTED -> OPEN only after all preconditions pass.
   const activeSessionRow = await reopenBillRequestedSession(tx, lockedSession);
 
+  // Step 4: Compute the next sequential round number for this table session.
   const [maxRow] = await tx
     .select({
       maxOrderNumber: sql<number>`coalesce(max(${orders.orderNumber}), 0)`,
@@ -98,6 +143,7 @@ async function executeCreateOrderTx(
 
   const nextOrderNumber = Number(maxRow?.maxOrderNumber ?? 0) + 1;
 
+  // Step 5: Persist the order header and all immutable order_items snapshots.
   const [insertedOrder] = await tx
     .insert(orders)
     .values({
@@ -145,6 +191,9 @@ async function executeCreateOrderTx(
   };
 }
 
+/**
+ * Factory for PostgreSQL-backed guest order creation and session order listing.
+ */
 export function createGuestOrderRepository(
   db: Database,
 ): Pick<GuestRepository, "createOrderInTransaction" | "listOrdersBySessionId"> {

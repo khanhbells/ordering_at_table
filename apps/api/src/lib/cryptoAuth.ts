@@ -1,15 +1,35 @@
+/**
+ * Cryptographic Primitives for Staff Authentication & Timing-Safe Comparisons.
+ *
+ * Responsibility:
+ * - Hashes and verifies staff passwords with Node `crypto.scrypt` + `crypto.timingSafeEqual`.
+ * - Provides constant-time dummy password verification (`verifyDummyPassword`) to prevent
+ *   email enumeration via login response latency.
+ * - Provides SHA-256 + `crypto.timingSafeEqual` string equality (`safeEqualStrings`) for
+ *   comparing table `session_pin` values without leaking length or throwing `RangeError`.
+ * - Signs and verifies HS256 staff JWTs.
+ *
+ * Flow:
+ * - Login -> `verifyPassword` (existing user) or `verifyDummyPassword` (unknown email) -> `signStaffJwt`.
+ * - Authenticated request -> `verifyStaffJwt` -> DB active-user check in `staff.service.ts`.
+ * - Guest PIN fallback -> `safeEqualStrings(inputPin, storedPin)`.
+ *
+ * Key Invariants / Edge Cases:
+ * - `verifyDummyPassword` always runs a real `crypto.scrypt` derivation and always returns `false`.
+ * - `safeEqualStrings` hashes both strings to fixed 32-byte SHA-256 digests before calling
+ *   `crypto.timingSafeEqual`, so inputs of different lengths never throw or leak length timing.
+ */
+
 import crypto from "node:crypto";
-import {
-  STAFF_JWT_TTL_SECONDS,
-  STAFF_LOGIN_RATE_LIMIT_MAX_FAILURES,
-  STAFF_LOGIN_RATE_LIMIT_WINDOW_MS,
-  USER_ROLES,
-  type UserRole,
-} from "@ordering-at-table/shared";
+import { STAFF_JWT_TTL_SECONDS, USER_ROLES, type UserRole } from "@ordering-at-table/shared";
 
 const SCRYPT_PREFIX = "scrypt";
 const SCRYPT_KEY_LENGTH = 64;
 const SCRYPT_SALT_BYTES = 16;
+
+// Fixed salt and expected digest used exclusively by `verifyDummyPassword` to mirror real scrypt cost.
+const DUMMY_SCRYPT_SALT_HEX = "00112233445566778899aabbccddeeff";
+const DUMMY_SCRYPT_EXPECTED_BUFFER = Buffer.alloc(SCRYPT_KEY_LENGTH, 0xa5);
 
 export interface StaffJwtClaims {
   sub: string;
@@ -35,7 +55,7 @@ function deriveScryptKey(password: string, saltHex: string): Promise<Buffer> {
 }
 
 /**
- * Hashes a staff password using Node crypto.scrypt with a random 16-byte salt.
+ * Hashes a staff password using Node `crypto.scrypt` with a random 16-byte salt.
  */
 export async function hashPassword(password: string): Promise<string> {
   const saltHex = crypto.randomBytes(SCRYPT_SALT_BYTES).toString("hex");
@@ -47,6 +67,7 @@ export async function hashPassword(password: string): Promise<string> {
  * Verifies a plaintext password against a stored scrypt hash in constant time.
  */
 export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  // Step 1: Parse and validate the `scrypt$<saltHex>$<hashHex>` storage format.
   const parts = storedHash.split("$");
   if (parts.length !== 3 || parts[0] !== SCRYPT_PREFIX) {
     return false;
@@ -62,12 +83,41 @@ export async function verifyPassword(password: string, storedHash: string): Prom
     return false;
   }
 
+  // Step 2: Derive the candidate key with the stored salt and compare in constant time.
   const derivedBuffer = await deriveScryptKey(password, saltHex);
   if (derivedBuffer.length !== expectedBuffer.length) {
     return false;
   }
 
   return crypto.timingSafeEqual(derivedBuffer, expectedBuffer);
+}
+
+/**
+ * Executes a full `crypto.scrypt` derivation and constant-time comparison against a
+ * fixed dummy buffer, always returning `false`. Called when a login email does not exist
+ * so response latency matches an invalid-password check.
+ */
+export async function verifyDummyPassword(password: string): Promise<boolean> {
+  const derivedBuffer = await deriveScryptKey(password, DUMMY_SCRYPT_SALT_HEX);
+  crypto.timingSafeEqual(derivedBuffer, DUMMY_SCRYPT_EXPECTED_BUFFER);
+  return false;
+}
+
+/**
+ * Compares two secret strings (such as `session_pin`) in constant time by hashing both
+ * inputs with SHA-256 into fixed 32-byte digests prior to `crypto.timingSafeEqual`.
+ * Safely handles `null`, `undefined`, empty strings, and mismatched lengths.
+ */
+export function safeEqualStrings(
+  left: string | null | undefined,
+  right: string | null | undefined,
+): boolean {
+  if (typeof left !== "string" || typeof right !== "string") {
+    return false;
+  }
+  const leftDigest = crypto.createHash("sha256").update(left, "utf8").digest();
+  const rightDigest = crypto.createHash("sha256").update(right, "utf8").digest();
+  return crypto.timingSafeEqual(leftDigest, rightDigest);
 }
 
 function encodeBase64Url(input: Buffer | string): string {
@@ -125,6 +175,7 @@ export function verifyStaffJwt(
   secret: string,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): StaffJwtPayload | null {
+  // Step 1: Split compact JWS into 3 non-empty segments and validate signature in constant time.
   const parts = token.split(".");
   if (parts.length !== 3) {
     return null;
@@ -149,6 +200,7 @@ export function verifyStaffJwt(
     return null;
   }
 
+  // Step 2: Decode header/payload JSON and strictly verify algorithm, types, and expiration.
   let header: unknown;
   let payload: unknown;
   try {
@@ -197,61 +249,4 @@ export function verifyStaffJwt(
     iat: record.iat,
     exp: record.exp,
   };
-}
-
-export type RateLimitCheckResult =
-  | { allowed: true }
-  | { allowed: false; retryAfterSeconds: number };
-
-/**
- * In-memory sliding-window rate limiter keyed by client IP + normalized email.
- */
-export class LoginRateLimiter {
-  private readonly maxFailures: number;
-  private readonly windowMs: number;
-  private readonly failuresByKey = new Map<string, number[]>();
-
-  constructor(options?: { maxFailures?: number; windowMs?: number }) {
-    this.maxFailures = options?.maxFailures ?? STAFF_LOGIN_RATE_LIMIT_MAX_FAILURES;
-    this.windowMs = options?.windowMs ?? STAFF_LOGIN_RATE_LIMIT_WINDOW_MS;
-  }
-
-  static buildKey(ip: string, normalizedEmail: string): string {
-    return `${ip}:${normalizedEmail}`;
-  }
-
-  private prune(key: string, nowMs: number): number[] {
-    const existing = this.failuresByKey.get(key);
-    if (!existing) {
-      return [];
-    }
-    const cutoff = nowMs - this.windowMs;
-    const active = existing.filter((timestamp) => timestamp > cutoff);
-    if (active.length === 0) {
-      this.failuresByKey.delete(key);
-    } else if (active.length !== existing.length) {
-      this.failuresByKey.set(key, active);
-    }
-    return active;
-  }
-
-  check(key: string, nowMs = Date.now()): RateLimitCheckResult {
-    const active = this.prune(key, nowMs);
-    if (active.length < this.maxFailures) {
-      return { allowed: true };
-    }
-    const oldest = active[0] ?? nowMs;
-    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000));
-    return { allowed: false, retryAfterSeconds };
-  }
-
-  recordFailure(key: string, nowMs = Date.now()): void {
-    const active = this.prune(key, nowMs);
-    active.push(nowMs);
-    this.failuresByKey.set(key, active);
-  }
-
-  reset(key: string): void {
-    this.failuresByKey.delete(key);
-  }
 }

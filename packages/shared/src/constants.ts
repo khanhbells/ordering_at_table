@@ -67,6 +67,14 @@ export const DEFAULT_GEOFENCE_RADIUS_M = 100;
 export const MIN_GEOFENCE_RADIUS_M = 20;
 export const MAX_GEOFENCE_RADIUS_M = 5000;
 
+/** PostgreSQL signed 32-bit integer upper bound (used to guard against SQLSTATE 22003). */
+export const PG_INT4_MAX = 2_147_483_647;
+export const MAX_GPS_ACCURACY_METERS = 100_000;
+export const MAX_BASE_PRICE_VND = 10_000_000;
+export const MAX_PRICE_DELTA_VND = 5_000_000;
+export const MAX_SORT_ORDER = 100_000;
+export const MAX_DISCOUNT_AMOUNT_VND = 100_000_000;
+
 export const modifierSnapshotItemSchema = z.object({
   group: z.string().min(1),
   option: z.string().min(1),

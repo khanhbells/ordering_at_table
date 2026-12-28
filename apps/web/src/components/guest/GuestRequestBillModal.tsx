@@ -11,7 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiClientError, requestGuestBill } from "../../lib/api.js";
 import { formatVnd } from "../../lib/currency.js";
 import { getBrowserCoordinates } from "../../lib/geolocation.js";
-import { appendQuickStaffNote } from "../../lib/guestView.js";
+import { appendQuickStaffNote, formatGuestApiErrorMessage } from "../../lib/guestView.js";
 import { ModalDialog } from "../ModalDialog.js";
 import { VietQrCard } from "../VietQrCard.js";
 
@@ -130,7 +130,7 @@ export function GuestRequestBillModal({
           onClose();
           onSessionClosed(error.message);
         } else {
-          setBillError(error.message);
+          setBillError(formatGuestApiErrorMessage(error));
         }
       } else {
         setBillError("Không thể gửi yêu cầu thanh toán. Vui lòng thử lại.");

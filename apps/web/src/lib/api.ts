@@ -16,18 +16,21 @@ export class ApiClientError extends Error {
   readonly status: number;
   readonly code: GuestApiErrorCode;
   readonly details?: Record<string, unknown>;
+  readonly retryAfterSeconds?: number;
 
   constructor(
     status: number,
     code: GuestApiErrorCode,
     message: string,
     details?: Record<string, unknown>,
+    retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = "ApiClientError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -39,8 +42,8 @@ function requestJson<T>(
     method: options.method,
     body: options.body,
     defaultErrorCode: "INTERNAL_ERROR",
-    createError: ({ status, code, message, details }) =>
-      new ApiClientError(status, code, message, details),
+    createError: ({ status, code, message, details, retryAfterSeconds }) =>
+      new ApiClientError(status, code, message, details, retryAfterSeconds),
   });
 }
 

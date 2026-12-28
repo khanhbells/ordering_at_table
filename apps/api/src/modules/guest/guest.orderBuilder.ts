@@ -1,6 +1,27 @@
+/**
+ * Guest Order Item Validator & Immutable Snapshot Builder.
+ *
+ * Responsibility:
+ * - Validates guest-submitted order lines against authoritative store catalog records
+ *   (existence, active status, stock availability, modifier group cardinality rules).
+ * - Computes immutable integer VND snapshots (`unitPriceSnapshot`, `modifiersPriceTotal`,
+ *   `lineTotal`) while guarding against PostgreSQL `INT4` (`2_147_483_647`) overflow.
+ *
+ * Flow:
+ * - Guest order items + DB catalog -> per-item availability & modifier validation
+ *   -> snapshot pricing & `PG_INT4_MAX` overflow guard -> `BuildPreparedOrderItemsResult`.
+ *
+ * Key Invariants / Edge Cases:
+ * - Server NEVER trusts client prices; all prices come strictly from `OrderableMenuItemRecord`.
+ * - Even with bounded `basePrice` and `priceDelta`, combining many high-priced modifiers with
+ *   `quantity = 99` could exceed `PG_INT4_MAX`; `INVALID_PRICE_OVERFLOW` fails cleanly with `400`
+ *   before hitting PostgreSQL SQLSTATE `22003`.
+ */
+
 import {
   type CreateGuestOrderBody,
   type ModifierSnapshotItem,
+  PG_INT4_MAX,
   type UnavailableOrderItemDetail,
   validateModifierGroupSelections,
 } from "@ordering-at-table/shared";
@@ -21,6 +42,12 @@ export type BuildPreparedOrderItemsResult =
     }
   | {
       ok: false;
+      code: "INVALID_PRICE_OVERFLOW";
+      message: string;
+      details: Record<string, unknown>;
+    }
+  | {
+      ok: false;
       code: "ITEM_UNAVAILABLE";
       unavailableItems: UnavailableOrderItemDetail[];
     };
@@ -28,8 +55,12 @@ export type BuildPreparedOrderItemsResult =
 type SingleItemPreparation =
   | { kind: "PREPARED"; item: CreateOrderItemRecordInput }
   | { kind: "UNAVAILABLE"; details: UnavailableOrderItemDetail[] }
-  | { kind: "INVALID_MODIFIER"; message: string; details: Record<string, unknown> };
+  | { kind: "INVALID_MODIFIER"; message: string; details: Record<string, unknown> }
+  | { kind: "PRICE_OVERFLOW"; message: string; details: Record<string, unknown> };
 
+/**
+ * Trims optional user-provided text fields and collapses empty/whitespace strings to `null`.
+ */
 export function normalizeOptionalText(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : null;
@@ -86,7 +117,9 @@ function buildOrderItemSnapshot(
     group: { name: string };
     option: { name: string; priceDelta: number };
   }>,
-): CreateOrderItemRecordInput {
+):
+  | { ok: true; item: CreateOrderItemRecordInput }
+  | { ok: false; message: string; details: Record<string, unknown> } {
   const modifiersSnapshot: ModifierSnapshotItem[] = selectedOptions.map(({ group, option }) => ({
     group: group.name,
     option: option.name,
@@ -99,15 +132,36 @@ function buildOrderItemSnapshot(
   const unitPriceSnapshot = dbItem.basePrice;
   const lineTotal = (unitPriceSnapshot + modifiersPriceTotal) * itemInput.quantity;
 
+  // Guard against PostgreSQL INT4 overflow when large modifier sums are multiplied by max quantity.
+  if (
+    !Number.isSafeInteger(modifiersPriceTotal) ||
+    modifiersPriceTotal > PG_INT4_MAX ||
+    !Number.isSafeInteger(lineTotal) ||
+    lineTotal > PG_INT4_MAX
+  ) {
+    return {
+      ok: false,
+      message: "Tổng tiền của món vượt quá giới hạn hệ thống cho phép.",
+      details: {
+        menuItemId: dbItem.id,
+        itemName: dbItem.name,
+        quantity: itemInput.quantity,
+      },
+    };
+  }
+
   return {
-    menuItemId: dbItem.id,
-    itemNameSnapshot: dbItem.name,
-    unitPriceSnapshot,
-    modifiersPriceTotal,
-    modifiersSnapshot,
-    quantity: itemInput.quantity,
-    lineTotal,
-    note: normalizeOptionalText(itemInput.note),
+    ok: true,
+    item: {
+      menuItemId: dbItem.id,
+      itemNameSnapshot: dbItem.name,
+      unitPriceSnapshot,
+      modifiersPriceTotal,
+      modifiersSnapshot,
+      quantity: itemInput.quantity,
+      lineTotal,
+      note: normalizeOptionalText(itemInput.note),
+    },
   };
 }
 
@@ -115,11 +169,13 @@ function prepareSingleOrderItem(
   itemInput: OrderItemInput,
   dbItem: OrderableMenuItemRecord | undefined,
 ): SingleItemPreparation {
+  // Step 1: Verify the menu item exists, is active (including category), and is in stock.
   const unavailableDetail = getMenuItemUnavailableDetail(itemInput.menuItemId, dbItem);
   if (unavailableDetail || !dbItem) {
     return { kind: "UNAVAILABLE", details: unavailableDetail ? [unavailableDetail] : [] };
   }
 
+  // Step 2: Validate modifier option selections against the item's modifier group rules.
   const selectionResult = validateModifierGroupSelections(
     dbItem.modifierGroups,
     itemInput.modifierOptionIds,
@@ -138,6 +194,7 @@ function prepareSingleOrderItem(
     };
   }
 
+  // Step 3: Verify all chosen modifier options are currently available.
   const unavailableOptions = selectionResult.selectedOptions.filter(
     ({ option }) => !option.isAvailable,
   );
@@ -155,9 +212,19 @@ function prepareSingleOrderItem(
     };
   }
 
+  // Step 4: Build immutable integer VND snapshot with PG INT4 overflow protection.
+  const snapshotResult = buildOrderItemSnapshot(dbItem, itemInput, selectionResult.selectedOptions);
+  if (!snapshotResult.ok) {
+    return {
+      kind: "PRICE_OVERFLOW",
+      message: snapshotResult.message,
+      details: snapshotResult.details,
+    };
+  }
+
   return {
     kind: "PREPARED",
-    item: buildOrderItemSnapshot(dbItem, itemInput, selectionResult.selectedOptions),
+    item: snapshotResult.item,
   };
 }
 
@@ -180,6 +247,14 @@ export function buildPreparedOrderItems(
       return {
         ok: false,
         code: "INVALID_MODIFIER_SELECTION",
+        message: result.message,
+        details: result.details,
+      };
+    }
+    if (result.kind === "PRICE_OVERFLOW") {
+      return {
+        ok: false,
+        code: "INVALID_PRICE_OVERFLOW",
         message: result.message,
         details: result.details,
       };

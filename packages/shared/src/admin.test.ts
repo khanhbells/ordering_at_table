@@ -1,12 +1,27 @@
 import { describe, expect, it } from "vitest";
 import {
   ADMIN_IMAGE_URL_MAX_LENGTH,
+  ADMIN_MODIFIER_MAX_SELECT,
+  createAreaBodySchema,
+  createCategoryBodySchema,
   createMenuItemBodySchema,
+  createModifierGroupBodySchema,
+  createModifierOptionBodySchema,
   createTableBodySchema,
   isValidModifierGroupRules,
+  updateCategoryBodySchema,
+  updateMenuItemBodySchema,
+  updateModifierGroupBodySchema,
+  updateModifierOptionBodySchema,
   updateStoreSettingsBodySchema,
   validateSafeHttpUrl,
 } from "./admin.js";
+import {
+  MAX_BASE_PRICE_VND,
+  MAX_PRICE_DELTA_VND,
+  MAX_SORT_ORDER,
+  PG_INT4_MAX,
+} from "./constants.js";
 
 describe("validateSafeHttpUrl", () => {
   it("accepts valid http and https URLs", () => {
@@ -137,6 +152,66 @@ describe("createMenuItemBodySchema", () => {
         categoryId: validCategoryId,
         name: "Phở",
         basePrice: -1000,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects integer inputs exceeding PostgreSQL INT4 safety ceilings (AC-10)", () => {
+    const validGroupId = "22222222-2222-4222-8222-222222222222";
+    expect(
+      createMenuItemBodySchema.safeParse({
+        categoryId: validCategoryId,
+        name: "Phở",
+        basePrice: MAX_BASE_PRICE_VND + 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      createMenuItemBodySchema.safeParse({
+        categoryId: validCategoryId,
+        name: "Phở",
+        basePrice: PG_INT4_MAX + 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      createModifierOptionBodySchema.safeParse({
+        groupId: validGroupId,
+        name: "Topping",
+        priceDelta: MAX_PRICE_DELTA_VND + 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      createCategoryBodySchema.safeParse({ name: "Món chính", sortOrder: MAX_SORT_ORDER + 1 })
+        .success,
+    ).toBe(false);
+    expect(
+      createAreaBodySchema.safeParse({ name: "Tầng 1", sortOrder: MAX_SORT_ORDER + 1 }).success,
+    ).toBe(false);
+    expect(
+      createModifierGroupBodySchema.safeParse({
+        name: "Topping",
+        selectionType: "MULTIPLE",
+        minSelect: 0,
+        maxSelect: ADMIN_MODIFIER_MAX_SELECT + 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      updateModifierGroupBodySchema.safeParse({
+        minSelect: -1,
+      }).success,
+    ).toBe(false);
+    expect(
+      updateMenuItemBodySchema.safeParse({
+        basePrice: MAX_BASE_PRICE_VND + 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      updateModifierOptionBodySchema.safeParse({
+        priceDelta: MAX_PRICE_DELTA_VND + 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      updateCategoryBodySchema.safeParse({
+        sortOrder: MAX_SORT_ORDER + 1,
       }).success,
     ).toBe(false);
   });

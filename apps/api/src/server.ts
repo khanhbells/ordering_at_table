@@ -8,12 +8,15 @@ import { createPgStaffRepository } from "./modules/staff/staff.repository.js";
 async function start(): Promise<void> {
   loadLocalEnvFile();
   const env = parseServerEnv(process.env);
-  const { db, pool } = createDatabaseClient();
+  const { db, pool } = createDatabaseClient(env.DATABASE_URL);
   const app = buildApp({
     guestRepository: createPgGuestRepository(db),
     staffRepository: createPgStaffRepository(db),
     adminRepository: createPgAdminRepository(db),
     jwtSecret: env.JWT_SECRET,
+    corsOrigin: env.CORS_ORIGIN,
+    trustProxy: env.TRUST_PROXY,
+    bodyLimit: env.BODY_LIMIT_BYTES,
   });
 
   app.addHook("onClose", async () => {

@@ -75,7 +75,8 @@ export interface CreateOrderTransactionInput {
 
 export type CreateOrderTransactionResult =
   | { ok: true; order: GuestOrderInfo; session: GuestSessionRecord }
-  | { ok: false; reason: "SESSION_NOT_FOUND" | "SESSION_CLOSED" };
+  | { ok: false; reason: "SESSION_NOT_FOUND" | "SESSION_CLOSED" }
+  | { ok: false; reason: "TOO_MANY_PENDING_ORDERS"; maxPendingOrders: number };
 
 export type RequestBillTransactionResult =
   | {

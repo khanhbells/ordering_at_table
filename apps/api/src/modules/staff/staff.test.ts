@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   type CreateGuestOrderResponse,
   type GuestMenuResponse,
@@ -32,7 +33,7 @@ import {
   getAllowedOrderActions,
   getAllowedOrderItemTargets,
 } from "@ordering-at-table/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildApp } from "../../app.js";
 import { hashPassword } from "../../lib/cryptoAuth.js";
 import type {
@@ -2138,6 +2139,83 @@ describe("Staff Auth & Kitchen Board API (SPEC-003)", () => {
       ).toBe(true);
     } finally {
       await app.close();
+    }
+  });
+
+  it("SPEC-008 AC-2 & AC-5: blocks IP-wide password spraying (20 fails/60s), preserves IP counter after valid login, and runs dummy scrypt for unknown emails", async () => {
+    const { app } = await createTestHarness();
+    const scryptSpy = vi.spyOn(crypto, "scrypt");
+    try {
+      // Unknown email still invokes real crypto.scrypt (timing safety) and returns 401.
+      const unknownRes = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "nobody-0@bepnha.local", password: "WrongPassword!" },
+      });
+      expect(unknownRes.statusCode).toBe(401);
+      expect(unknownRes.json<StaffApiErrorResponse>().error.code).toBe("INVALID_CREDENTIALS");
+      expect(scryptSpy).toHaveBeenCalledTimes(1);
+
+      // Accumulate 19 more failures across distinct emails from the same IP (total = 20).
+      for (let i = 1; i < 20; i += 1) {
+        const res = await app.inject({
+          method: "POST",
+          url: "/api/staff/auth/login",
+          payload: { email: `spray-${i}@bepnha.local`, password: "WrongPassword!" },
+        });
+        expect(res.statusCode).toBe(401);
+      }
+
+      // 21st attempt from the same IP (even with a brand new valid account) is blocked with 429.
+      const ipBlockedRes = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      expect(ipBlockedRes.statusCode).toBe(429);
+      expect(ipBlockedRes.json<StaffApiErrorResponse>().error.code).toBe("TOO_MANY_REQUESTS");
+      expect(Number(ipBlockedRes.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    } finally {
+      scryptSpy.mockRestore();
+      await app.close();
+    }
+
+    // Verify successful login resets only (ip, email) pair and does NOT clear the IP spraying counter.
+    const { app: app2 } = await createTestHarness();
+    try {
+      for (let i = 0; i < 19; i += 1) {
+        const res = await app2.inject({
+          method: "POST",
+          url: "/api/staff/auth/login",
+          payload: { email: `spray2-${i}@bepnha.local`, password: "WrongPassword!" },
+        });
+        expect(res.statusCode).toBe(401);
+      }
+
+      // Valid login succeeds (IP has 19 < 20 failures) and resets only (ip, staff@bepnha.local).
+      const validLogin = await app2.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      expect(validLogin.statusCode).toBe(200);
+
+      // 1 more failure brings IP total to 20 -> next attempt is blocked (proving IP counter was NOT reset).
+      const twentiethFail = await app2.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "spray2-final@bepnha.local", password: "WrongPassword!" },
+      });
+      expect(twentiethFail.statusCode).toBe(401);
+
+      const blockedAfterSuccess = await app2.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      expect(blockedAfterSuccess.statusCode).toBe(429);
+    } finally {
+      await app2.close();
     }
   });
 });

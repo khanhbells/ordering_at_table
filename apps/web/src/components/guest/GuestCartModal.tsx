@@ -21,6 +21,7 @@ import {
 } from "../../lib/cart.js";
 import { formatVnd } from "../../lib/currency.js";
 import { getBrowserCoordinates } from "../../lib/geolocation.js";
+import { formatGuestApiErrorMessage } from "../../lib/guestView.js";
 import { ModalDialog } from "../ModalDialog.js";
 
 interface CartSubmitErrorState {
@@ -173,7 +174,7 @@ export function GuestCartModal({
           onSessionClosed(error.message);
         } else {
           setCartError({
-            message: error.message,
+            message: formatGuestApiErrorMessage(error),
             unavailableItems: parseUnavailableItems(error.details),
           });
         }

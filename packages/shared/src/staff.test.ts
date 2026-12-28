@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { MAX_DISCOUNT_AMOUNT_VND, PG_INT4_MAX } from "./constants.js";
 import {
   CANCEL_REASON_MAX_LENGTH,
+  checkoutSessionBodySchema,
   deriveOrderStatusFromItems,
   getAllowedOrderActions,
   getAllowedOrderItemTargets,
@@ -139,5 +141,26 @@ describe("staff Zod schemas", () => {
     expect(updateAvailabilityBodySchema.parse({ isAvailable: false })).toEqual({
       isAvailable: false,
     });
+  });
+
+  it("enforces MAX_DISCOUNT_AMOUNT_VND on checkoutSessionBodySchema (AC-10)", () => {
+    expect(
+      checkoutSessionBodySchema.parse({
+        method: "CASH",
+        discountAmount: MAX_DISCOUNT_AMOUNT_VND,
+      }).discountAmount,
+    ).toBe(MAX_DISCOUNT_AMOUNT_VND);
+    expect(
+      checkoutSessionBodySchema.safeParse({
+        method: "CASH",
+        discountAmount: MAX_DISCOUNT_AMOUNT_VND + 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      checkoutSessionBodySchema.safeParse({
+        method: "CASH",
+        discountAmount: PG_INT4_MAX + 1,
+      }).success,
+    ).toBe(false);
   });
 });

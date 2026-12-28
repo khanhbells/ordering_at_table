@@ -1,18 +1,21 @@
 import crypto from "node:crypto";
-import type {
-  CallStaffResponse,
-  CreateGuestOrderResponse,
-  GuestApiErrorResponse,
-  GuestMenuCategory,
-  GuestMenuResponse,
-  GuestOrderInfo,
-  GuestServiceRequestInfo,
-  OpenTableSessionResponse,
-  RequestBillResponse,
-  UnavailableOrderItemDetail,
+import {
+  type CallStaffResponse,
+  type CreateGuestOrderResponse,
+  type GuestApiErrorResponse,
+  type GuestMenuCategory,
+  type GuestMenuResponse,
+  type GuestOrderInfo,
+  type GuestServiceRequestInfo,
+  MAX_GPS_ACCURACY_METERS,
+  MAX_PENDING_ORDERS_PER_SESSION,
+  type OpenTableSessionResponse,
+  type RequestBillResponse,
+  type UnavailableOrderItemDetail,
 } from "@ordering-at-table/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../../app.js";
+import { PublicGuestRateLimiter } from "../../lib/rateLimiter.js";
 import type {
   GuestRepository,
   GuestSessionRecord,
@@ -386,6 +389,18 @@ function createInMemoryGuestRepository(overrides?: {
         if (session.status !== "OPEN" && session.status !== "BILL_REQUESTED") {
           return { ok: false, reason: "SESSION_CLOSED" };
         }
+        if (input.status === "PENDING") {
+          const pendingCount = orders.filter(
+            (o) => o.tableSessionId === input.tableSessionId && o.status === "PENDING",
+          ).length;
+          if (pendingCount >= MAX_PENDING_ORDERS_PER_SESSION) {
+            return {
+              ok: false,
+              reason: "TOO_MANY_PENDING_ORDERS",
+              maxPendingOrders: MAX_PENDING_ORDERS_PER_SESSION,
+            };
+          }
+        }
         if (session.status === "BILL_REQUESTED") {
           session.status = "OPEN";
         }
@@ -467,8 +482,14 @@ describe("Guest QR session, menu, and call-staff API", () => {
     }
   });
 
-  function createTestApp(repo: GuestRepository) {
-    const app = buildApp({ guestRepository: repo });
+  function createTestApp(
+    repo: GuestRepository,
+    options?: { publicRateLimiter?: PublicGuestRateLimiter | null },
+  ) {
+    const app = buildApp({
+      guestRepository: repo,
+      publicRateLimiter: options?.publicRateLimiter,
+    });
     appsToClose.push(app);
     return app;
   }
@@ -1496,5 +1517,297 @@ describe("Guest QR session, menu, and call-staff API", () => {
     });
     expect(closedRes.statusCode).toBe(409);
     expect(closedRes.json<GuestApiErrorResponse>().error.code).toBe("SESSION_CLOSED");
+  });
+
+  it("SPEC-008 AC-3: enforces rate limits on all 5 /api/public/* routes with Retry-After and independent write buckets", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000080";
+    const { repository } = createInMemoryGuestRepository({
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+    const limiter = new PublicGuestRateLimiter({
+      sessionOpenPerIp: 2,
+      menuPerIpToken: 2,
+      menuPerIp: 10,
+      actionPerSession: 2,
+      actionPerIp: 10,
+      windowMs: 60_000,
+    });
+    const app = createTestApp(repository, { publicRateLimiter: limiter });
+
+    // 1) POST /session (limit 2)
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await app.inject({
+        method: "POST",
+        url: "/api/public/tables/qr-b01-demo/session",
+        payload: { latitude: 10.7769, longitude: 106.7008 },
+      });
+      expect(ok.statusCode).toBe(200);
+    }
+    const sessionBlocked = await app.inject({
+      method: "POST",
+      url: "/api/public/tables/qr-b01-demo/session",
+      payload: { latitude: 10.7769, longitude: 106.7008 },
+    });
+    expect(sessionBlocked.statusCode).toBe(429);
+    expect(Number(sessionBlocked.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    expect(sessionBlocked.json<GuestApiErrorResponse>().error.code).toBe("TOO_MANY_REQUESTS");
+
+    // 2) GET /menu (limit 2 per ip+qrToken; case-sensitive token)
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await app.inject({ method: "GET", url: "/api/public/tables/qr-b01-demo/menu" });
+      expect(ok.statusCode).toBe(200);
+    }
+    const menuBlocked = await app.inject({
+      method: "GET",
+      url: "/api/public/tables/qr-b01-demo/menu",
+    });
+    expect(menuBlocked.statusCode).toBe(429);
+    expect(Number(menuBlocked.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    // Different casing on qrToken is NOT throttled by the lowercase bucket (returns 404 TABLE_NOT_FOUND, not 429)
+    const upperTokenRes = await app.inject({
+      method: "GET",
+      url: "/api/public/tables/QR-B01-DEMO/menu",
+    });
+    expect(upperTokenRes.statusCode).toBe(404);
+
+    // 3) POST /orders (limit 2)
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/orders`,
+        payload: {
+          latitude: 10.7769,
+          longitude: 106.7008,
+          items: [
+            {
+              menuItemId: "50000000-0000-4000-8000-000000000001",
+              modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+              quantity: 1,
+            },
+          ],
+        },
+      });
+      expect(ok.statusCode).toBe(201);
+    }
+    const orderBlocked = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.7769,
+        longitude: 106.7008,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(orderBlocked.statusCode).toBe(429);
+    expect(orderBlocked.json<GuestApiErrorResponse>().error.code).toBe("TOO_MANY_REQUESTS");
+
+    // 4) POST /call-staff uses independent bucket (still allowed after /orders blocked!)
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/call-staff`,
+        payload: { latitude: 10.7769, longitude: 106.7008, note: "Cho thêm đũa" },
+      });
+      expect([200, 201]).toContain(ok.statusCode);
+    }
+    const callBlocked = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/call-staff`,
+      payload: { latitude: 10.7769, longitude: 106.7008 },
+    });
+    expect(callBlocked.statusCode).toBe(429);
+
+    // 5) POST /request-bill uses independent bucket (still allowed after /call-staff blocked!)
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/request-bill`,
+        payload: { latitude: 10.7769, longitude: 106.7008 },
+      });
+      expect([200, 201]).toContain(ok.statusCode);
+    }
+    const billBlocked = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/request-bill`,
+      payload: { latitude: 10.7769, longitude: 106.7008 },
+    });
+    expect(billBlocked.statusCode).toBe(429);
+  });
+
+  it("SPEC-008 AC-4: enforces atomic MAX_PENDING_ORDERS_PER_SESSION (5), preserves BILL_REQUESTED, and allows auto-confirmed orders", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000081";
+    const nowIso = new Date().toISOString();
+    const fourPendingOrders: GuestOrderInfo[] = Array.from({ length: 4 }, (_, index) => ({
+      id: crypto.randomUUID(),
+      tableSessionId: sessionId,
+      orderNumber: index + 1,
+      guestDeviceId: null,
+      guestName: null,
+      status: "PENDING",
+      locationStatus: "GPS_UNAVAILABLE",
+      distanceMeters: null,
+      gpsAccuracyM: null,
+      note: null,
+      confirmedAt: null,
+      createdAt: nowIso,
+      items: [],
+    }));
+
+    const { repository, sessions, orders } = createInMemoryGuestRepository({
+      store: { autoConfirmOrder: true, geofenceFallbackMode: "REQUIRE_STAFF_CONFIRM" },
+      initialSession: { id: sessionId, status: "OPEN" },
+      initialOrders: fourPendingOrders,
+    });
+    const app = createTestApp(repository, { publicRateLimiter: null });
+
+    const pendingPayload = {
+      items: [
+        {
+          menuItemId: "50000000-0000-4000-8000-000000000001",
+          modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+          quantity: 1,
+        },
+      ],
+    };
+
+    // 4 existing PENDING + 3 concurrent PENDING requests -> exactly 1 succeeds (201), 2 get 429
+    const results = await Promise.all([
+      app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/orders`,
+        payload: pendingPayload,
+      }),
+      app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/orders`,
+        payload: pendingPayload,
+      }),
+      app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${sessionId}/orders`,
+        payload: pendingPayload,
+      }),
+    ]);
+
+    const statusCodes = results.map((r) => r.statusCode).sort((a, b) => a - b);
+    expect(statusCodes).toEqual([201, 429, 429]);
+    expect(orders.filter((o) => o.status === "PENDING").length).toBe(
+      MAX_PENDING_ORDERS_PER_SESSION,
+    );
+
+    const rejected = results.find((r) => r.statusCode === 429);
+    expect(rejected?.json<GuestApiErrorResponse>()).toMatchObject({
+      error: {
+        code: "TOO_MANY_PENDING_ORDERS",
+        details: { maxPendingOrders: MAX_PENDING_ORDERS_PER_SESSION },
+      },
+    });
+
+    // When session is BILL_REQUESTED, a rejected PENDING order MUST NOT revert it to OPEN.
+    const activeSession = sessions[0];
+    if (activeSession) {
+      activeSession.status = "BILL_REQUESTED";
+    }
+    const rejectedDuringBill = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: pendingPayload,
+    });
+    expect(rejectedDuringBill.statusCode).toBe(429);
+    expect(sessions[0]?.status).toBe("BILL_REQUESTED");
+
+    // GPS-verified order with autoConfirmOrder=true creates CONFIRMED order -> bypasses PENDING cap.
+    const verifiedOrder = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        ...pendingPayload,
+        latitude: 10.776889,
+        longitude: 106.700806,
+      },
+    });
+    expect(verifiedOrder.statusCode).toBe(201);
+    expect(verifiedOrder.json<CreateGuestOrderResponse>().order.status).toBe("CONFIRMED");
+  });
+
+  it("SPEC-008 AC-5 & AC-10: checks PIN timing-safely with mismatched lengths and rejects INT4/lineTotal overflows", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000082";
+    const { repository, categories } = createInMemoryGuestRepository({
+      store: { geofenceFallbackMode: "PIN_BYPASS" },
+      initialSession: { id: sessionId, status: "OPEN", sessionPin: "482910" },
+    });
+    const app = createTestApp(repository, { publicRateLimiter: null });
+
+    // Mismatched-length PIN must return 403 GEOFENCE_PIN_REQUIRED (never throw RangeError 500)
+    const shortPinRes = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/call-staff`,
+      payload: { sessionPin: "48" },
+    });
+    expect(shortPinRes.statusCode).toBe(403);
+    expect(shortPinRes.json<GuestApiErrorResponse>().error.code).toBe("GEOFENCE_PIN_REQUIRED");
+
+    const rightPinRes = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/call-staff`,
+      payload: { sessionPin: "482910" },
+    });
+    expect(rightPinRes.statusCode).toBe(201);
+
+    // AC-10: accuracyMeters > MAX_GPS_ACCURACY_METERS -> 400 VALIDATION_ERROR
+    const overflowAccuracyRes = await app.inject({
+      method: "POST",
+      url: "/api/public/tables/qr-b01-demo/session",
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        accuracyMeters: MAX_GPS_ACCURACY_METERS + 1,
+      },
+    });
+    expect(overflowAccuracyRes.statusCode).toBe(400);
+    expect(overflowAccuracyRes.json<GuestApiErrorResponse>().error.code).toBe("VALIDATION_ERROR");
+
+    // AC-10: lineTotal > PG_INT4_MAX using realistic within-bounds catalog prices
+    // (basePrice=10_000_000 <= MAX_BASE_PRICE_VND + 3 modifiers each priceDelta=5_000_000 <= MAX_PRICE_DELTA_VND,
+    //  multiplied by quantity=99 -> 2_475_000_000 > PG_INT4_MAX) -> 400 VALIDATION_ERROR
+    const teaItem = categories[1]?.items[0];
+    if (teaItem) {
+      teaItem.basePrice = 10_000_000;
+      const toppingGroup = teaItem.modifierGroups[0];
+      if (toppingGroup) {
+        toppingGroup.maxSelect = 3;
+        for (const opt of toppingGroup.options) {
+          opt.isAvailable = true;
+          opt.priceDelta = 5_000_000;
+        }
+      }
+    }
+    const overflowLineTotalRes = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000004",
+            modifierOptionIds: [
+              "70000000-0000-4000-8000-000000000006",
+              "70000000-0000-4000-8000-000000000007",
+              "70000000-0000-4000-8000-000000000008",
+            ],
+            quantity: 99,
+          },
+        ],
+      },
+    });
+    expect(overflowLineTotalRes.statusCode).toBe(400);
+    expect(overflowLineTotalRes.json<GuestApiErrorResponse>().error.code).toBe("VALIDATION_ERROR");
   });
 });

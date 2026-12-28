@@ -1,5 +1,24 @@
+/**
+ * Guest UI Pure View Formatting & Error Mapping Helpers.
+ *
+ * Responsibility:
+ * - Provides deterministic, framework-free formatters for modifier labels, price deltas,
+ *   geofence fallback badges, order/item status badges, quick note concatenation, and
+ *   polite Vietnamese error messages for anti-abuse responses (`429`, `413`).
+ *
+ * Flow:
+ * - API error / domain DTO -> pure helper -> rendered in Guest pages, banners, and modal alerts.
+ *
+ * Key Invariants / Edge Cases:
+ * - `formatGuestApiErrorMessage` prefers header-derived `retryAfterSeconds`, falls back to
+ *   `details.retryAfterSeconds`, and always renders a polite message even if both are absent.
+ * - `appendQuickStaffNote` enforces `maxLength` in JS because HTML `maxLength` does not block
+ *   programmatic button updates (`G3`).
+ */
+
 import {
   CALL_STAFF_NOTE_MAX_LENGTH,
+  type GuestApiErrorCode,
   type GuestGeofenceResult,
   type GuestMenuCategory,
   type GuestMenuItem,
@@ -10,6 +29,51 @@ import {
 import { formatVnd } from "./currency.js";
 
 export { extractQrTokenFromPath } from "./routing.js";
+
+export interface GuestApiErrorLike {
+  code: GuestApiErrorCode;
+  message: string;
+  retryAfterSeconds?: number;
+  details?: Record<string, unknown>;
+}
+
+function extractPositiveNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
+ * Formats guest API errors into polite, actionable Vietnamese messages for banners,
+ * blocked views, and modal `role="alert"` boxes—specifically handling `429 TOO_MANY_REQUESTS`,
+ * `429 TOO_MANY_PENDING_ORDERS`, and `413 PAYLOAD_TOO_LARGE`.
+ */
+export function formatGuestApiErrorMessage(error: GuestApiErrorLike): string {
+  // Step 1: Handle per-IP / per-session rate limit rejections with optional Retry-After hint.
+  if (error.code === "TOO_MANY_REQUESTS") {
+    const retrySeconds =
+      extractPositiveNumber(error.retryAfterSeconds) ??
+      extractPositiveNumber(error.details?.retryAfterSeconds);
+    if (retrySeconds !== null) {
+      return `Bạn thao tác hơi nhanh. Vui lòng chờ khoảng ${Math.ceil(retrySeconds)} giây rồi thử lại.`;
+    }
+    return "Bạn thao tác hơi nhanh. Vui lòng chờ một chút rồi thử lại.";
+  }
+
+  // Step 2: Handle atomic per-session PENDING order cap rejections clearly.
+  if (error.code === "TOO_MANY_PENDING_ORDERS") {
+    const maxPending = extractPositiveNumber(error.details?.maxPendingOrders);
+    if (maxPending !== null) {
+      return `Bàn đang có tối đa ${Math.floor(maxPending)} đơn chờ nhân viên xác nhận. Vui lòng chờ nhân viên duyệt đơn trước khi đặt thêm.`;
+    }
+    return "Bàn đang có nhiều đơn chờ nhân viên xác nhận. Vui lòng chờ nhân viên duyệt đơn trước khi đặt thêm.";
+  }
+
+  // Step 3: Handle oversized payload rejections cleanly.
+  if (error.code === "PAYLOAD_TOO_LARGE") {
+    return "Dữ liệu gửi lên quá lớn. Vui lòng rút gọn ghi chú hoặc giảm số lượng món rồi thử lại.";
+  }
+
+  return error.message;
+}
 
 export function getModifierRuleLabel(group: GuestModifierGroup): string {
   const requirement = group.isRequired ? "Bắt buộc" : "Tùy chọn";

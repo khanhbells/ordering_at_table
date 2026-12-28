@@ -1,3 +1,21 @@
+/**
+ * Guest Domain Business Service (QR Session, Geofencing, Service Requests & Orders).
+ *
+ * Responsibility:
+ * - Enforces backend Haversine geofencing and constant-time `session_pin` verification.
+ * - Orchestrates table session opening/reuse, menu reads, call-staff/bill requests, and
+ *   snapshot-backed order submission with per-session `PENDING` cap handling.
+ *
+ * Flow:
+ * - `guest.routes.ts` -> `GuestService` (geofence + catalog validation) -> `GuestRepository` -> DTO.
+ *
+ * Key Invariants / Edge Cases:
+ * - `sessionPin` comparison uses SHA-256 + `crypto.timingSafeEqual` (`safeEqualStrings`) so
+ *   timing side channels cannot leak PIN length or contents.
+ * - `TOO_MANY_PENDING_ORDERS` from the repository maps to HTTP `429` with `maxPendingOrders`.
+ * - `INVALID_PRICE_OVERFLOW` from the order builder maps to HTTP `400 VALIDATION_ERROR`.
+ */
+
 import {
   type CallStaffBody,
   type CallStaffResponse,
@@ -18,6 +36,7 @@ import {
   calculateSessionSubtotalAmount,
   evaluateGeofence,
 } from "@ordering-at-table/shared";
+import { safeEqualStrings } from "../../lib/cryptoAuth.js";
 import { HttpAppError } from "../../lib/httpError.js";
 import { buildPreparedOrderItems, normalizeOptionalText } from "./guest.orderBuilder.js";
 import type {
@@ -134,7 +153,11 @@ function checkGeofenceOrThrow(
     );
   }
 
-  if (geofence.requiresPin && (!existingSessionPin || input.sessionPin !== existingSessionPin)) {
+  // Compare table session PIN using constant-time SHA-256 digest equality to prevent timing leaks.
+  if (
+    geofence.requiresPin &&
+    (!existingSessionPin || !safeEqualStrings(input.sessionPin, existingSessionPin))
+  ) {
     throw new GuestAppError(
       403,
       "GEOFENCE_PIN_REQUIRED",
@@ -304,6 +327,7 @@ export function createGuestService(repository: GuestRepository) {
       sessionId: string,
       input: CreateGuestOrderBody,
     ): Promise<CreateGuestOrderResponse> {
+      // Step 1: Validate active session context, backend geofence/PIN, and menu catalog snapshots.
       const context = await requireActiveSessionContext(repository, sessionId);
       const geofence = checkGeofenceOrThrow(context.store, input, context.session.sessionPin);
 
@@ -323,6 +347,14 @@ export function createGuestService(repository: GuestRepository) {
             preparedResult.details,
           );
         }
+        if (preparedResult.code === "INVALID_PRICE_OVERFLOW") {
+          throw new GuestAppError(
+            400,
+            "VALIDATION_ERROR",
+            preparedResult.message,
+            preparedResult.details,
+          );
+        }
         throw new GuestAppError(
           409,
           "ITEM_UNAVAILABLE",
@@ -331,10 +363,12 @@ export function createGuestService(repository: GuestRepository) {
         );
       }
 
+      // Step 2: Derive initial order status (`CONFIRMED` only if store auto-confirms AND GPS verified).
       const autoConfirm = context.store.autoConfirmOrder && !geofence.requiresStaffConfirm;
       const orderStatus: OrderStatus = autoConfirm ? "CONFIRMED" : "PENDING";
       const confirmedAt = autoConfirm ? new Date() : null;
 
+      // Step 3: Commit atomically under `table_sessions FOR UPDATE` lock (enforces PENDING cap).
       const txResult = await repository.createOrderInTransaction({
         storeId: context.store.id,
         tableSessionId: context.session.id,
@@ -350,6 +384,14 @@ export function createGuestService(repository: GuestRepository) {
       });
 
       if (!txResult.ok) {
+        if (txResult.reason === "TOO_MANY_PENDING_ORDERS") {
+          throw new GuestAppError(
+            429,
+            "TOO_MANY_PENDING_ORDERS",
+            "Bàn hiện có quá nhiều đơn đang chờ nhân viên xác nhận. Vui lòng chờ nhân viên duyệt đơn trước khi đặt thêm.",
+            { maxPendingOrders: txResult.maxPendingOrders },
+          );
+        }
         throwSessionTransactionFailure(txResult.reason);
       }
 

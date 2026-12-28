@@ -1,6 +1,9 @@
 import { z } from "zod";
 import {
+  MAX_BASE_PRICE_VND,
   MAX_GEOFENCE_RADIUS_M,
+  MAX_PRICE_DELTA_VND,
+  MAX_SORT_ORDER,
   MIN_GEOFENCE_RADIUS_M,
   geofenceFallbackModeSchema,
   modifierSelectionTypeSchema,
@@ -8,6 +11,7 @@ import {
 import {
   ADMIN_IMAGE_URL_MAX_LENGTH,
   ADMIN_ITEM_DESCRIPTION_MAX_LENGTH,
+  ADMIN_MODIFIER_MAX_SELECT,
   ADMIN_TABLE_CAPACITY_MAX,
   hasAnyDefinedField,
   validateSafeHttpUrl,
@@ -28,6 +32,7 @@ export const ADMIN_API_ERROR_CODES = [
   "AREA_INACTIVE",
   "TABLE_HAS_ACTIVE_SESSION",
   "QR_TOKEN_CONFLICT",
+  "PAYLOAD_TOO_LARGE",
   "INTERNAL_ERROR",
 ] as const;
 export type AdminApiErrorCode = (typeof ADMIN_API_ERROR_CODES)[number];
@@ -118,7 +123,7 @@ export const adminTableIdParamsSchema = z.object({
 
 export const createCategoryBodySchema = z.object({
   name: z.string().trim().min(1).max(100),
-  sortOrder: z.number().int().min(0).default(0),
+  sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).default(0),
   isActive: z.boolean().default(true),
 });
 export type CreateCategoryBody = z.infer<typeof createCategoryBodySchema>;
@@ -126,7 +131,7 @@ export type CreateCategoryBody = z.infer<typeof createCategoryBodySchema>;
 export const updateCategoryBodySchema = z
   .object({
     name: z.string().trim().min(1).max(100).optional(),
-    sortOrder: z.number().int().min(0).optional(),
+    sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).optional(),
     isActive: z.boolean().optional(),
   })
   .refine(hasAnyDefinedField, { message: "Cần ít nhất một trường để cập nhật." });
@@ -138,11 +143,11 @@ export const createMenuItemBodySchema = z.object({
   categoryId: z.string().uuid(),
   name: z.string().trim().min(1).max(200),
   description: nullableDescriptionSchema.optional().default(null),
-  basePrice: z.number().int().min(0),
+  basePrice: z.number().int().min(0).max(MAX_BASE_PRICE_VND),
   imageUrl: nullableImageUrlSchema.optional().default(null),
   isAvailable: z.boolean().default(true),
   isActive: z.boolean().default(true),
-  sortOrder: z.number().int().min(0).default(0),
+  sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).default(0),
 });
 export type CreateMenuItemBody = z.infer<typeof createMenuItemBodySchema>;
 
@@ -151,11 +156,11 @@ export const updateMenuItemBodySchema = z
     categoryId: z.string().uuid().optional(),
     name: z.string().trim().min(1).max(200).optional(),
     description: nullableDescriptionSchema.optional(),
-    basePrice: z.number().int().min(0).optional(),
+    basePrice: z.number().int().min(0).max(MAX_BASE_PRICE_VND).optional(),
     imageUrl: nullableImageUrlSchema.optional(),
     isAvailable: z.boolean().optional(),
     isActive: z.boolean().optional(),
-    sortOrder: z.number().int().min(0).optional(),
+    sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).optional(),
   })
   .refine(hasAnyDefinedField, { message: "Cần ít nhất một trường để cập nhật." });
 export type UpdateMenuItemBody = z.infer<typeof updateMenuItemBodySchema>;
@@ -173,9 +178,9 @@ export const createModifierGroupBodySchema = z.object({
   name: z.string().trim().min(1).max(100),
   selectionType: modifierSelectionTypeSchema,
   isRequired: z.boolean().default(false),
-  minSelect: z.number().int().default(0),
-  maxSelect: z.number().int().default(1),
-  sortOrder: z.number().int().min(0).default(0),
+  minSelect: z.number().int().min(0).max(ADMIN_MODIFIER_MAX_SELECT).default(0),
+  maxSelect: z.number().int().min(0).max(ADMIN_MODIFIER_MAX_SELECT).default(1),
+  sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).default(0),
 });
 export type CreateModifierGroupBody = z.infer<typeof createModifierGroupBodySchema>;
 
@@ -184,9 +189,9 @@ export const updateModifierGroupBodySchema = z
     name: z.string().trim().min(1).max(100).optional(),
     selectionType: modifierSelectionTypeSchema.optional(),
     isRequired: z.boolean().optional(),
-    minSelect: z.number().int().optional(),
-    maxSelect: z.number().int().optional(),
-    sortOrder: z.number().int().min(0).optional(),
+    minSelect: z.number().int().min(0).max(ADMIN_MODIFIER_MAX_SELECT).optional(),
+    maxSelect: z.number().int().min(0).max(ADMIN_MODIFIER_MAX_SELECT).optional(),
+    sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).optional(),
   })
   .refine(hasAnyDefinedField, { message: "Cần ít nhất một trường để cập nhật." });
 export type UpdateModifierGroupBody = z.infer<typeof updateModifierGroupBodySchema>;
@@ -194,18 +199,18 @@ export type UpdateModifierGroupBody = z.infer<typeof updateModifierGroupBodySche
 export const createModifierOptionBodySchema = z.object({
   groupId: z.string().uuid(),
   name: z.string().trim().min(1).max(100),
-  priceDelta: z.number().int().min(0).default(0),
+  priceDelta: z.number().int().min(0).max(MAX_PRICE_DELTA_VND).default(0),
   isAvailable: z.boolean().default(true),
-  sortOrder: z.number().int().min(0).default(0),
+  sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).default(0),
 });
 export type CreateModifierOptionBody = z.infer<typeof createModifierOptionBodySchema>;
 
 export const updateModifierOptionBodySchema = z
   .object({
     name: z.string().trim().min(1).max(100).optional(),
-    priceDelta: z.number().int().min(0).optional(),
+    priceDelta: z.number().int().min(0).max(MAX_PRICE_DELTA_VND).optional(),
     isAvailable: z.boolean().optional(),
-    sortOrder: z.number().int().min(0).optional(),
+    sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).optional(),
   })
   .refine(hasAnyDefinedField, { message: "Cần ít nhất một trường để cập nhật." });
 export type UpdateModifierOptionBody = z.infer<typeof updateModifierOptionBodySchema>;
@@ -214,7 +219,7 @@ export type UpdateModifierOptionBody = z.infer<typeof updateModifierOptionBodySc
 
 export const createAreaBodySchema = z.object({
   name: z.string().trim().min(1).max(100),
-  sortOrder: z.number().int().min(0).default(0),
+  sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).default(0),
   isActive: z.boolean().default(true),
 });
 export type CreateAreaBody = z.infer<typeof createAreaBodySchema>;
@@ -222,7 +227,7 @@ export type CreateAreaBody = z.infer<typeof createAreaBodySchema>;
 export const updateAreaBodySchema = z
   .object({
     name: z.string().trim().min(1).max(100).optional(),
-    sortOrder: z.number().int().min(0).optional(),
+    sortOrder: z.number().int().min(0).max(MAX_SORT_ORDER).optional(),
     isActive: z.boolean().optional(),
   })
   .refine(hasAnyDefinedField, { message: "Cần ít nhất một trường để cập nhật." });

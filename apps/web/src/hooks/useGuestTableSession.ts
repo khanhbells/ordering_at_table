@@ -16,6 +16,7 @@ import {
   saveCartForSession,
 } from "../lib/cart.js";
 import { getBrowserCoordinates } from "../lib/geolocation.js";
+import { formatGuestApiErrorMessage } from "../lib/guestView.js";
 import { useVisibilityPolling } from "./useVisibilityPolling.js";
 
 export interface GuestBlockedState {
@@ -104,7 +105,7 @@ export function useGuestTableSession(qrToken: string) {
         if (error instanceof ApiClientError) {
           setBlocked({
             code: error.code,
-            message: error.message,
+            message: formatGuestApiErrorMessage(error),
             details: error.details,
           });
         } else {
@@ -141,7 +142,7 @@ export function useGuestTableSession(qrToken: string) {
         if (manual && requestSeq === seqRef.current) {
           const message =
             error instanceof ApiClientError
-              ? error.message
+              ? formatGuestApiErrorMessage(error)
               : "Không thể làm mới thực đơn. Vui lòng thử lại.";
           setFeedbackBanner({ tone: "error", text: message });
         }

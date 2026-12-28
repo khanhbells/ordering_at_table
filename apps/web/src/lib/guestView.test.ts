@@ -4,6 +4,7 @@ import {
   appendQuickStaffNote,
   extractQrTokenFromPath,
   findMenuItemById,
+  formatGuestApiErrorMessage,
   formatPriceDelta,
   getGeofenceStatusBadge,
   getModifierRuleLabel,
@@ -115,5 +116,63 @@ describe("guestView helpers", () => {
 
     const nearLimit = "a".repeat(295);
     expect(appendQuickStaffNote(nearLimit, "Xin thêm khăn giấy", 300)).toBe(nearLimit);
+  });
+
+  it("formats 429 TOO_MANY_REQUESTS, TOO_MANY_PENDING_ORDERS, and 413 PAYLOAD_TOO_LARGE politely (AC-12)", () => {
+    expect(
+      formatGuestApiErrorMessage({
+        code: "TOO_MANY_REQUESTS",
+        message: "Raw server text",
+        retryAfterSeconds: 25,
+      }),
+    ).toBe("Bạn thao tác hơi nhanh. Vui lòng chờ khoảng 25 giây rồi thử lại.");
+
+    expect(
+      formatGuestApiErrorMessage({
+        code: "TOO_MANY_REQUESTS",
+        message: "Raw server text",
+        details: { retryAfterSeconds: 12 },
+      }),
+    ).toBe("Bạn thao tác hơi nhanh. Vui lòng chờ khoảng 12 giây rồi thử lại.");
+
+    expect(
+      formatGuestApiErrorMessage({
+        code: "TOO_MANY_REQUESTS",
+        message: "Raw server text",
+      }),
+    ).toBe("Bạn thao tác hơi nhanh. Vui lòng chờ một chút rồi thử lại.");
+
+    expect(
+      formatGuestApiErrorMessage({
+        code: "TOO_MANY_PENDING_ORDERS",
+        message: "Raw server text",
+        details: { maxPendingOrders: 5 },
+      }),
+    ).toBe(
+      "Bàn đang có tối đa 5 đơn chờ nhân viên xác nhận. Vui lòng chờ nhân viên duyệt đơn trước khi đặt thêm.",
+    );
+
+    expect(
+      formatGuestApiErrorMessage({
+        code: "TOO_MANY_PENDING_ORDERS",
+        message: "Raw server text",
+      }),
+    ).toBe(
+      "Bàn đang có nhiều đơn chờ nhân viên xác nhận. Vui lòng chờ nhân viên duyệt đơn trước khi đặt thêm.",
+    );
+
+    expect(
+      formatGuestApiErrorMessage({
+        code: "PAYLOAD_TOO_LARGE",
+        message: "Raw server text",
+      }),
+    ).toContain("quá lớn");
+
+    expect(
+      formatGuestApiErrorMessage({
+        code: "GEOFENCE_OUT_OF_RANGE",
+        message: "Bạn đang ở ngoài phạm vi quán.",
+      }),
+    ).toBe("Bạn đang ở ngoài phạm vi quán.");
   });
 });

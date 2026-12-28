@@ -72,4 +72,30 @@ describe("check-arch.mjs maintainability rules (ARCH-06..08)", () => {
     assert.equal(cycles.length, 1);
     assert.equal(cycles[0].rule, "ARCH-08");
   });
+
+  it("ARCH-09 blocks dangerous XSS/exec/raw-SQL sinks and hardcoded secrets while ignoring explanatory comments", () => {
+    const xss = checkFileContent(
+      "apps/web/src/components/Bad.tsx",
+      "export const Bad = () => <div dangerouslySetInnerHTML={{ __html: x }} />;\n",
+    );
+    assert.ok(xss.some((v) => v.rule === "ARCH-09"));
+
+    const rawSql = checkFileContent(
+      "apps/api/src/modules/guest/guest.menu.repository.ts",
+      "const q = sql.raw(`SELECT * FROM ${tbl}`);\n",
+    );
+    assert.ok(rawSql.some((v) => v.rule === "ARCH-09"));
+
+    const evalSink = checkFileContent("apps/api/src/lib/bad.ts", "export const x = eval('1+1');\n");
+    assert.ok(evalSink.some((v) => v.rule === "ARCH-09"));
+
+    const safeComment = checkFileContent(
+      "apps/web/src/components/Good.tsx",
+      "// Never use dangerouslySetInnerHTML or eval() here.\nexport const Good = () => <div />;\n",
+    );
+    assert.equal(
+      safeComment.some((v) => v.rule === "ARCH-09"),
+      false,
+    );
+  });
 });

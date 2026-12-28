@@ -1,3 +1,22 @@
+/**
+ * Staff Operations & Authentication Service.
+ *
+ * Responsibility:
+ * - Authenticates staff/admin credentials with 2-tier bounded rate limiting (`(ip, email)` + `ip`)
+ *   and constant-time dummy scrypt checks to prevent account enumeration.
+ * - Verifies HS256 JWTs against active DB user records and enforces tenant (`storeId`) scoping
+ *   across kitchen board reads, order/item transitions, service requests, availability, and billing.
+ *
+ * Flow:
+ * - `staff.routes.ts` -> `StaffService` (2-tier rate limit + scrypt/JWT + domain rules) -> `StaffRepository`.
+ *
+ * Key Invariants / Edge Cases:
+ * - Unknown emails execute `verifyDummyPassword` before returning `401 INVALID_CREDENTIALS`.
+ * - Failed logins increment BOTH `(ip, email)` and `ip` tiers; successful login resets ONLY
+ *   `(ip, email)` so an attacker cannot clear IP-wide spraying counters with a valid account.
+ * - `ACCOUNT_DISABLED` does not increment login failure counters.
+ */
+
 import {
   type StaffBoardCounts,
   type StaffBoardResponse,
@@ -16,11 +35,12 @@ import {
   calculateSessionSubtotalAmount,
 } from "@ordering-at-table/shared";
 import {
-  LoginRateLimiter,
   signStaffJwt,
+  verifyDummyPassword,
   verifyPassword,
   verifyStaffJwt,
 } from "../../lib/cryptoAuth.js";
+import { LoginRateLimiter } from "../../lib/rateLimiter.js";
 import { createStaffBillingService } from "./staff.billing.service.js";
 import {
   StaffAppError,
@@ -86,9 +106,9 @@ export function createStaffService(repository: StaffRepository, options: StaffSe
 
   return {
     async login(input: StaffLoginBody, clientIp: string): Promise<StaffLoginResponse> {
+      // Step 1: Enforce 2-tier rate limiting (`(ip, email)` + `ip`) before touching the DB or scrypt.
       const normalizedEmail = input.email.trim().toLowerCase();
-      const rateLimitKey = LoginRateLimiter.buildKey(clientIp, normalizedEmail);
-      const limitCheck = rateLimiter.check(rateLimitKey);
+      const limitCheck = rateLimiter.checkLogin(clientIp, normalizedEmail);
       if (!limitCheck.allowed) {
         throw new StaffAppError(
           429,
@@ -98,23 +118,28 @@ export function createStaffService(repository: StaffRepository, options: StaffSe
         );
       }
 
+      // Step 2: Look up user; run dummy scrypt on miss so latency matches an invalid-password response.
       const user = await repository.findUserByEmail(normalizedEmail);
       if (!user) {
-        rateLimiter.recordFailure(rateLimitKey);
+        await verifyDummyPassword(input.password);
+        rateLimiter.recordLoginFailure(clientIp, normalizedEmail);
         throw new StaffAppError(401, "INVALID_CREDENTIALS", "Email hoặc mật khẩu không đúng.");
       }
 
+      // Step 3: Verify password in constant time and record both tiers on mismatch.
       const passwordValid = await verifyPassword(input.password, user.passwordHash);
       if (!passwordValid) {
-        rateLimiter.recordFailure(rateLimitKey);
+        rateLimiter.recordLoginFailure(clientIp, normalizedEmail);
         throw new StaffAppError(401, "INVALID_CREDENTIALS", "Email hoặc mật khẩu không đúng.");
       }
 
+      // Step 4: Reject disabled accounts without incrementing failure counters.
       if (!user.isActive) {
         throw new StaffAppError(403, "ACCOUNT_DISABLED", "Tài khoản nhân viên đã bị khóa.");
       }
 
-      rateLimiter.reset(rateLimitKey);
+      // Step 5: Clear only the `(ip, email)` counter (never the IP counter) and issue JWT.
+      rateLimiter.resetPair(clientIp, normalizedEmail);
 
       const { token, expiresAt } = signStaffJwt(
         {

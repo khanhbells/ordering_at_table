@@ -8,7 +8,7 @@ import {
 import { useEffect, useState } from "react";
 import { ApiClientError, requestCallStaff } from "../../lib/api.js";
 import { getBrowserCoordinates } from "../../lib/geolocation.js";
-import { appendQuickStaffNote } from "../../lib/guestView.js";
+import { appendQuickStaffNote, formatGuestApiErrorMessage } from "../../lib/guestView.js";
 import { ModalDialog } from "../ModalDialog.js";
 
 const QUICK_STAFF_NOTES = [
@@ -109,7 +109,7 @@ export function GuestCallStaffModal({
           onClose();
           onSessionClosed(error.message);
         } else {
-          setCallError(error.message);
+          setCallError(formatGuestApiErrorMessage(error));
         }
       } else {
         setCallError("Không thể gửi yêu cầu gọi nhân viên. Vui lòng thử lại.");

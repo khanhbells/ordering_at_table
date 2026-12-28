@@ -1,6 +1,34 @@
+/**
+ * Fastify Application Composition Root.
+ *
+ * Responsibility:
+ * - Assembles Fastify with hardened runtime defaults (`trustProxy`, `bodyLimit`, Pino `redact`),
+ *   CORS allowlist, security headers, global error masking, and dependency-injected domain modules.
+ *
+ * Flow:
+ * - `buildApp(options)` -> Fastify instance + security plugins -> `/health` -> Guest/Staff/Admin routes.
+ *
+ * Key Invariants / Edge Cases:
+ * - Repositories and rate limiters are injected via `BuildAppOptions` so tests run fully in-memory
+ *   without opening a `pg.Pool` (`G6`).
+ * - Passing `publicRateLimiter: null` disables public route rate limiting for specialized tests;
+ *   omitting it installs a fresh default `PublicGuestRateLimiter` per app instance.
+ */
+
 import { DEFAULT_GEOFENCE_RADIUS_M } from "@ordering-at-table/shared";
 import Fastify, { type FastifyInstance } from "fastify";
-import { TEST_JWT_SECRET_FALLBACK } from "./lib/serverEnv.js";
+import { type LoginRateLimiter, PublicGuestRateLimiter } from "./lib/rateLimiter.js";
+import {
+  LOGGER_REDACT_PATHS,
+  registerCorsHook,
+  registerGlobalErrorHandler,
+  registerSecurityHeadersHook,
+} from "./lib/securityPlugins.js";
+import {
+  DEFAULT_BODY_LIMIT_BYTES,
+  TEST_JWT_SECRET_FALLBACK,
+  type TrustProxyConfig,
+} from "./lib/serverEnv.js";
 import type { AdminRepository } from "./modules/admin/admin.repository.js";
 import { registerAdminRoutes } from "./modules/admin/admin.routes.js";
 import { createAdminService } from "./modules/admin/admin.service.js";
@@ -18,34 +46,40 @@ export interface BuildAppOptions {
   adminQrTokenGenerator?: () => string;
   jwtSecret?: string;
   corsOrigin?: string;
+  trustProxy?: TrustProxyConfig;
+  bodyLimit?: number;
+  publicRateLimiter?: PublicGuestRateLimiter | null;
+  loginRateLimiter?: LoginRateLimiter;
 }
 
+/**
+ * Builds and configures the Fastify HTTP server instance with all security hooks and
+ * requested domain route modules.
+ */
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
+  const nodeEnv = process.env.NODE_ENV ?? "development";
+
+  // Step 1: Initialize Fastify with redacted logger, peer-validated trustProxy, and bounded bodyLimit.
   const app = Fastify({
-    logger: process.env.NODE_ENV !== "test",
+    logger:
+      nodeEnv === "test"
+        ? false
+        : {
+            redact: {
+              paths: [...LOGGER_REDACT_PATHS],
+              censor: "[REDACTED]",
+            },
+          },
+    trustProxy: options.trustProxy ?? false,
+    bodyLimit: options.bodyLimit ?? DEFAULT_BODY_LIMIT_BYTES,
   });
 
-  const rawAllowedOrigins =
-    options.corsOrigin ?? process.env.CORS_ORIGIN ?? "http://localhost:5173,http://10.10.10.18";
-  const allowedOrigins = rawAllowedOrigins
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter((origin) => origin.length > 0);
+  // Step 2: Install CORS allowlist, HTTP security headers (+ no-store), and safe error masking.
+  registerCorsHook(app, options.corsOrigin ?? process.env.CORS_ORIGIN, nodeEnv);
+  registerSecurityHeadersHook(app);
+  registerGlobalErrorHandler(app);
 
-  app.addHook("onRequest", async (request, reply) => {
-    const requestOrigin = request.headers.origin;
-    if (requestOrigin && (allowedOrigins.includes("*") || allowedOrigins.includes(requestOrigin))) {
-      reply.header("Access-Control-Allow-Origin", requestOrigin);
-      reply.header("Vary", "Origin");
-      reply.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-      reply.header("Access-Control-Allow-Headers", "Content-Type,Authorization");
-    }
-
-    if (request.method === "OPTIONS") {
-      await reply.code(204).send();
-    }
-  });
-
+  // Step 3: Register health probe and injected domain modules.
   app.get("/health", async () => {
     return {
       status: "ok",
@@ -57,7 +91,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   if (options.guestRepository) {
     const guestService = createGuestService(options.guestRepository);
-    registerGuestRoutes(app, guestService);
+    const publicRateLimiter =
+      options.publicRateLimiter === undefined
+        ? new PublicGuestRateLimiter()
+        : options.publicRateLimiter;
+    registerGuestRoutes(app, guestService, publicRateLimiter ?? undefined);
   }
 
   let staffService: ReturnType<typeof createStaffService> | null = null;
@@ -65,7 +103,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const resolvedSecret =
       options.jwtSecret ??
       process.env.JWT_SECRET ??
-      (process.env.NODE_ENV === "test" ? TEST_JWT_SECRET_FALLBACK : undefined);
+      (nodeEnv === "test" ? TEST_JWT_SECRET_FALLBACK : undefined);
 
     if (!resolvedSecret || resolvedSecret.length < 32) {
       throw new Error("JWT_SECRET must be provided and at least 32 characters long.");
@@ -73,6 +111,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
     staffService = createStaffService(options.staffRepository, {
       jwtSecret: resolvedSecret,
+      rateLimiter: options.loginRateLimiter,
     });
     registerStaffRoutes(app, staffService);
   }

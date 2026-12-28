@@ -1,12 +1,18 @@
 import { z } from "zod";
 import { PAYMENT_REFERENCE_MAX_LENGTH } from "../billing.js";
-import { orderItemStatusSchema, orderStatusSchema, paymentMethodSchema } from "../constants.js";
+import {
+  MAX_DISCOUNT_AMOUNT_VND,
+  orderItemStatusSchema,
+  orderStatusSchema,
+  paymentMethodSchema,
+} from "../constants.js";
 
 export const STAFF_POLL_INTERVAL_MS = 5_000;
 export const CANCEL_REASON_MAX_LENGTH = 200;
 export const STAFF_HISTORY_LIMIT = 50;
 export const STAFF_JWT_TTL_SECONDS = 43_200;
 export const STAFF_LOGIN_RATE_LIMIT_MAX_FAILURES = 5;
+export const STAFF_LOGIN_IP_RATE_LIMIT_MAX_FAILURES = 20;
 export const STAFF_LOGIN_RATE_LIMIT_WINDOW_MS = 60_000;
 
 export const STAFF_ORDER_ACTIONS = [
@@ -37,6 +43,7 @@ export const STAFF_API_ERROR_CODES = [
   "STATUS_CONFLICT",
   "REQUEST_ALREADY_RESOLVED",
   "TOO_MANY_REQUESTS",
+  "PAYLOAD_TOO_LARGE",
   "INTERNAL_ERROR",
 ] as const;
 export type StaffApiErrorCode = (typeof STAFF_API_ERROR_CODES)[number];
@@ -87,7 +94,7 @@ export const staffSessionIdParamsSchema = z.object({
 
 export const checkoutSessionBodySchema = z.object({
   method: paymentMethodSchema,
-  discountAmount: z.number().int().nonnegative().default(0),
+  discountAmount: z.number().int().nonnegative().max(MAX_DISCOUNT_AMOUNT_VND).default(0),
   referenceCode: z
     .string()
     .trim()

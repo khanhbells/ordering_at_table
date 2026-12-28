@@ -13,6 +13,7 @@
  *   ARCH-06: Production file size budget <= 500 lines (with Ratchet ceiling for legacy files)
  *   ARCH-07: Cross-module isolation inside apps/api/src/modules/<domain>/
  *   ARCH-08: Zero circular relative dependencies across production modules
+ *   ARCH-09: Static AppSec hygiene (no XSS/code-exec/raw-SQL sinks or hardcoded secrets)
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -269,6 +270,106 @@ function checkHygieneAndMaintainability(normalized, content, imports) {
   return violations;
 }
 
+const SECURITY_SINK_PATTERNS = [
+  {
+    pattern: /\bdangerouslySetInnerHTML\b/,
+    message:
+      "Cấm dùng dangerouslySetInnerHTML (rủi ro XSS). Dùng React JSX/SVG hoặc toDataURL an toàn.",
+  },
+  {
+    pattern: /\.(?:innerHTML|outerHTML)\s*=/,
+    message: "Cấm gán trực tiếp .innerHTML/.outerHTML (rủi ro XSS).",
+  },
+  {
+    pattern: /\bdocument\.write\s*\(/,
+    message: "Cấm dùng document.write() (rủi ro XSS).",
+  },
+  {
+    pattern: /(?:^|[^.\w$])eval\s*\(/,
+    message: "Cấm dùng eval() trong production code (rủi ro code injection).",
+  },
+  {
+    pattern: /\bnew\s+Function\s*\(/,
+    message: "Cấm dùng new Function() trong production code (rủi ro code injection).",
+  },
+  {
+    pattern: /\bsql\.raw\s*\(/,
+    message:
+      "Cấm dùng sql.raw() (rủi ro SQL injection). Luôn dùng parameterized query của Drizzle.",
+  },
+];
+
+const HARDCODED_SECRET_PATTERNS = [
+  {
+    pattern: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/,
+    message: "Phát hiện Private Key hardcode trong source code!",
+  },
+  {
+    pattern: /\bAKIA[0-9A-Z]{16}\b/,
+    message: "Phát hiện AWS Access Key ID hardcode trong source code!",
+  },
+  {
+    pattern: /\bghp_[A-Za-z0-9]{36}\b/,
+    message: "Phát hiện GitHub Personal Access Token hardcode trong source code!",
+  },
+];
+
+/**
+ * Removes JS/TS comment lines before matching code sinks so explanatory comments
+ * mentioning forbidden APIs never cause false positives.
+ */
+function stripCommentOnlyLines(content) {
+  return content
+    .split("\n")
+    .filter((line) => {
+      const trimmed = line.trim();
+      return (
+        !trimmed.startsWith("//") &&
+        !trimmed.startsWith("*") &&
+        !trimmed.startsWith("/*") &&
+        !trimmed.startsWith("{/*")
+      );
+    })
+    .join("\n");
+}
+
+/**
+ * ARCH-09: Static AppSec hygiene guard blocking dangerous XSS/exec/SQL sinks and hardcoded secrets.
+ */
+function checkStaticSecurityHygiene(normalized, content) {
+  const violations = [];
+  const codeWithoutComments = stripCommentOnlyLines(content);
+
+  for (const rule of SECURITY_SINK_PATTERNS) {
+    if (rule.pattern.test(codeWithoutComments)) {
+      violations.push({ file: normalized, rule: "ARCH-09", message: rule.message });
+    }
+  }
+
+  for (const rule of HARDCODED_SECRET_PATTERNS) {
+    if (rule.pattern.test(content)) {
+      violations.push({ file: normalized, rule: "ARCH-09", message: rule.message });
+    }
+  }
+
+  const hasWildcardCors = /Access-Control-Allow-Origin["']\s*,\s*["']\*["']/.test(
+    codeWithoutComments,
+  );
+  const hasCorsCredentials = /Access-Control-Allow-Credentials["']\s*,\s*["']true["']/.test(
+    codeWithoutComments,
+  );
+  if (hasWildcardCors && hasCorsCredentials) {
+    violations.push({
+      file: normalized,
+      rule: "ARCH-09",
+      message:
+        "Cấm kết hợp Access-Control-Allow-Origin: * với Access-Control-Allow-Credentials: true.",
+    });
+  }
+
+  return violations;
+}
+
 export function checkFileContent(relPath, content) {
   const normalized = relPath.replaceAll("\\", "/");
   const isTestFile = /\.test\.[jt]sx?$/.test(normalized);
@@ -280,6 +381,7 @@ export function checkFileContent(relPath, content) {
   const violations = [...checkLayerImports(normalized, imports)];
   if (!isTestFile) {
     violations.push(...checkHygieneAndMaintainability(normalized, content, imports));
+    violations.push(...checkStaticSecurityHygiene(normalized, content));
   }
   return violations;
 }
@@ -391,7 +493,7 @@ function main() {
     process.exit(1);
   }
 
-  console.log(`✅ Architecture check passed (${scannedEntries.length} files, 8 rules).`);
+  console.log(`✅ Architecture check passed (${scannedEntries.length} files, 9 rules).`);
 }
 
 const isDirectExecution =

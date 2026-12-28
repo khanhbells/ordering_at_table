@@ -19,14 +19,25 @@ export function GuestBlockedView({
     typeof blocked.details?.distanceMeters === "number" ? blocked.details.distanceMeters : null;
   const allowedRadius =
     typeof blocked.details?.allowedRadiusM === "number" ? blocked.details.allowedRadiusM : null;
+  const isRateLimited = blocked.code === "TOO_MANY_REQUESTS";
 
   return (
     <main className="mx-auto flex min-h-screen max-w-lg flex-col justify-center gap-4 px-6 py-10">
-      <div className="rounded-2xl border border-rose-200 bg-white p-6 shadow-xs">
-        <span className="inline-block rounded-full bg-rose-100 px-3 py-1 text-xs font-semibold text-rose-700">
-          {blocked.code}
+      <div
+        className={`rounded-2xl border bg-white p-6 shadow-xs ${
+          isRateLimited ? "border-amber-200" : "border-rose-200"
+        }`}
+      >
+        <span
+          className={`inline-block rounded-full px-3 py-1 text-xs font-semibold ${
+            isRateLimited ? "bg-amber-100 text-amber-800" : "bg-rose-100 text-rose-700"
+          }`}
+        >
+          {isRateLimited ? "Tạm giới hạn thao tác" : blocked.code}
         </span>
-        <h1 className="mt-3 text-xl font-bold text-stone-900">Không thể mở phiên bàn</h1>
+        <h1 className="mt-3 text-xl font-bold text-stone-900">
+          {isRateLimited ? "Bạn thao tác hơi nhanh" : "Không thể mở phiên bàn"}
+        </h1>
         <p className="mt-2 text-sm leading-relaxed text-stone-600">{blocked.message}</p>
 
         {distance !== null && allowedRadius !== null && (
