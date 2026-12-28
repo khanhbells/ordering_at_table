@@ -2,10 +2,11 @@
  * Fastify Security Plugins, Hooks, Logger Redaction, and Global Error Masking.
  *
  * Responsibility:
- * - Defines Pino log redaction paths (`LOGGER_REDACT_PATHS`) so secrets, tokens, passwords,
- *   and session PINs are never printed to logs.
- * - Enforces strict CORS allowlist handling (never reflecting arbitrary origins), always emits
- *   `Vary: Origin`, and exposes `Retry-After` to cross-origin browsers.
+ * - Defines Pino log redaction paths (`LOGGER_REDACT_PATHS`) so secrets, tokens, passwords
+ *   (including `currentPassword` / `newPassword`), and session PINs are never printed to logs.
+ * - Enforces strict CORS allowlist handling (never reflecting arbitrary origins): delegates
+ *   exact allowlist credentialed CORS (`Access-Control-Allow-Credentials: true`) to `corsPolicy.ts`
+ *   while keeping non-production wildcard CORS strictly non-credentialed (`ARCH-09`).
  * - Attaches baseline HTTP security headers on every response and `Cache-Control: no-store`
  *   on `/api/staff/*` and `/api/admin/*`.
  * - Registers a global Fastify `setErrorHandler` that standardizes `413 PAYLOAD_TOO_LARGE`,
@@ -14,11 +15,12 @@
  * - Provides a reusable `preHandler` adapter for `/api/public/*` rate limiting.
  *
  * Flow:
- * - `buildApp()` -> `registerCorsHook` (`onRequest`) -> route `preHandler` rate limit -> handler
- *   -> `registerGlobalErrorHandler` (on error) -> `registerSecurityHeadersHook` (`onSend`).
+ * - `buildApp()` -> `resolveAllowedCorsOrigins` (`corsPolicy.ts`) -> `registerCorsHook` (`onRequest`)
+ *   -> route `preHandler` rate limit -> handler -> `registerGlobalErrorHandler` -> `registerSecurityHeadersHook` (`onSend`).
  *
  * Key Invariants / Edge Cases:
- * - Delegates `CORS_ORIGIN` parsing to `parseCorsOrigins` in `serverEnv.ts` (single source of truth).
+ * - Delegates `CORS_ORIGIN` parsing and credentialed header emission to `corsPolicy.ts` so this
+ *   file never combines `Access-Control-Allow-Origin: "*"` with `Access-Control-Allow-Credentials: "true"` (`ARCH-09`).
  * - Query strings are stripped from `request.url` before matching `/api/staff` & `/api/admin`
  *   for `Cache-Control: no-store`.
  * - Unexpected `5xx` errors are logged with full diagnostics on the server while returning only
@@ -27,17 +29,26 @@
 
 import type { FastifyError, FastifyInstance, FastifyRequest, preHandlerHookHandler } from "fastify";
 import { ZodError } from "zod";
+import {
+  DEFAULT_DEV_CORS_ORIGIN,
+  type ResolvedCorsPolicy,
+  applyCredentialedCorsHeaders,
+  resolveAllowedCorsOrigins,
+} from "./corsPolicy.js";
 import { type ApiErrorPayload, HttpAppError } from "./httpError.js";
 import type { RateLimitCheckResult } from "./rateLimiter.js";
-import { parseCorsOrigins } from "./serverEnv.js";
 
-export const DEFAULT_DEV_CORS_ORIGIN = "http://localhost:5173,http://10.10.10.18";
+export { DEFAULT_DEV_CORS_ORIGIN, resolveAllowedCorsOrigins, type ResolvedCorsPolicy };
 
 export const LOGGER_REDACT_PATHS = [
   "req.headers.authorization",
   "req.headers.cookie",
   "password",
   "*.password",
+  "currentPassword",
+  "*.currentPassword",
+  "newPassword",
+  "*.newPassword",
   "accessToken",
   "*.accessToken",
   "sessionPin",
@@ -52,55 +63,23 @@ export const API_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Permissions-Policy": "camera=(), microphone=(), geolocation=(self)",
 };
 
-export interface ResolvedCorsPolicy {
-  allowWildcard: boolean;
-  allowedOrigins: ReadonlySet<string>;
-}
-
 /**
- * Resolves the runtime CORS allowlist policy using the shared `parseCorsOrigins` validator.
- * Fails fast in production when `CORS_ORIGIN` is missing, wildcarded (`*`), or malformed.
+ * Registers the `onRequest` CORS hook. Emits credentialed CORS headers ONLY for exact allowlisted
+ * origins (via `applyCredentialedCorsHeaders`), falls back to non-credentialed `*` in non-prod
+ * wildcard mode, always sets `Vary: Origin`, and short-circuits `OPTIONS` preflight with `204`.
  */
-export function resolveAllowedCorsOrigins(
-  rawCorsOrigin: string | undefined,
-  nodeEnv: string,
-): ResolvedCorsPolicy {
-  const parsed = parseCorsOrigins(rawCorsOrigin, nodeEnv, {
-    defaultDevValue: DEFAULT_DEV_CORS_ORIGIN,
-  });
-  if (!parsed) {
-    throw new Error("CORS_ORIGIN cannot be empty.");
-  }
-  return {
-    allowWildcard: parsed.allowWildcard,
-    allowedOrigins: parsed.allowedOrigins,
-  };
-}
-
-/**
- * Registers the `onRequest` CORS hook. Never reflects untrusted origins, always sets
- * `Vary: Origin`, exposes `Retry-After`, and short-circuits `OPTIONS` preflight with `204`.
- */
-export function registerCorsHook(
-  app: FastifyInstance,
-  rawCorsOrigin: string | undefined,
-  nodeEnv: string,
-): void {
-  const policy = resolveAllowedCorsOrigins(rawCorsOrigin, nodeEnv);
-
+export function registerCorsHook(app: FastifyInstance, policy: ResolvedCorsPolicy): void {
   app.addHook("onRequest", async (request, reply) => {
-    // Always advertise Vary: Origin so shared caches never cross-serve CORS headers.
+    // Step 1: Always advertise Vary: Origin so shared caches never cross-serve CORS headers.
     reply.header("Vary", "Origin");
 
+    // Step 2: Match exact allowlist (credentialed) or non-production wildcard (never credentialed).
     const requestOrigin = request.headers.origin;
     if (typeof requestOrigin === "string" && requestOrigin.length > 0) {
       if (policy.allowedOrigins.has(requestOrigin)) {
-        reply.header("Access-Control-Allow-Origin", requestOrigin);
-        reply.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-        reply.header("Access-Control-Allow-Headers", "Content-Type,Authorization");
-        reply.header("Access-Control-Expose-Headers", "Retry-After");
+        applyCredentialedCorsHeaders(reply, requestOrigin);
       } else if (policy.allowWildcard) {
-        // Non-production wildcard mode returns literal "*" instead of reflecting arbitrary origins.
+        // Non-production wildcard mode returns literal "*" without credentials.
         reply.header("Access-Control-Allow-Origin", "*");
         reply.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
         reply.header("Access-Control-Allow-Headers", "Content-Type,Authorization");
@@ -108,6 +87,7 @@ export function registerCorsHook(
       }
     }
 
+    // Step 3: Short-circuit preflight OPTIONS requests with 204 No Content.
     if (request.method === "OPTIONS") {
       await reply.code(204).send();
     }

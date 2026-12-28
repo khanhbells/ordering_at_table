@@ -13,8 +13,8 @@ class TestApiError extends Error {
   }
 }
 
-describe("httpClient.requestJsonCore", () => {
-  it("sends GET without Content-Type and attaches Bearer token when provided", async () => {
+describe("httpClient.requestJsonCore (AC-9)", () => {
+  it("sends GET without Content-Type and forwards credentials: 'include' for cookie auth", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), {
         status: 200,
@@ -24,7 +24,7 @@ describe("httpClient.requestJsonCore", () => {
 
     const data = await requestJsonCore<{ ok: boolean }, "INTERNAL_ERROR">("/api/staff/board", {
       baseUrl: "https://api.example.com/",
-      token: "jwt-abc",
+      credentials: "include",
       defaultErrorCode: "INTERNAL_ERROR",
       createError: (ctx) => new TestApiError(ctx),
       fetchImpl: fetchMock,
@@ -33,13 +33,12 @@ describe("httpClient.requestJsonCore", () => {
     expect(data).toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledWith("https://api.example.com/api/staff/board", {
       method: "GET",
-      headers: {
-        Authorization: "Bearer jwt-abc",
-      },
+      headers: {},
+      credentials: "include",
     });
   });
 
-  it("serializes JSON body and sets Content-Type automatically", async () => {
+  it("serializes JSON body and sets Content-Type automatically without credentials when omitted", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify({ created: true }), {
         status: 201,
@@ -88,6 +87,7 @@ describe("httpClient.requestJsonCore", () => {
     await expect(
       requestJsonCore("/api/staff/auth/login", {
         method: "POST",
+        credentials: "include",
         body: { email: "a@b.c", password: "x" },
         defaultErrorCode: "INTERNAL_ERROR",
         createError: (ctx) => new TestApiError(ctx),
@@ -117,7 +117,7 @@ describe("httpClient.requestJsonCore", () => {
 
     await expect(
       requestJsonCore("/api/admin/menu", {
-        token: "admin-jwt",
+        credentials: "include",
         defaultErrorCode: "INTERNAL_ERROR",
         fallbackMessage: (status) => `Yêu cầu quản trị thất bại (HTTP ${status})`,
         createError: (ctx) => new TestApiError(ctx),

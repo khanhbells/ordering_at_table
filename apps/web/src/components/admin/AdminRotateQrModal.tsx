@@ -6,7 +6,6 @@ import { ModalDialog } from "../ModalDialog.js";
 
 interface AdminRotateQrModalProps {
   tableId: string | null;
-  token: string;
   tables: AdminTableInfo[];
   onClose: () => void;
   onRefresh: () => Promise<void>;
@@ -17,7 +16,6 @@ interface AdminRotateQrModalProps {
 
 export function AdminRotateQrModal({
   tableId,
-  token,
   tables,
   onClose,
   onRefresh,
@@ -43,7 +41,7 @@ export function AdminRotateQrModal({
     setRotateError(null);
     setRotateSubmitting(true);
     try {
-      const result = await rotateAdminTableQr(token, tableId);
+      const result = await rotateAdminTableQr(tableId);
       await onRefresh();
       onClose();
       onSuccess(`Đã đổi mã QR mới cho ${result.table.name} (${result.table.code}).`);

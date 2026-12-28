@@ -23,7 +23,6 @@ import { ModalDialog } from "../ModalDialog.js";
 interface StaffCancelOrderModalProps {
   target: StaffCancelModalTarget | null;
   orders: readonly StaffOrderInfo[];
-  token: string | null;
   onClose: () => void;
   onUnauthorized: () => void;
   onSuccess: () => Promise<void>;
@@ -33,7 +32,6 @@ interface StaffCancelOrderModalProps {
 export function StaffCancelOrderModal({
   target,
   orders,
-  token,
   onClose,
   onUnauthorized,
   onSuccess,
@@ -98,10 +96,6 @@ export function StaffCancelOrderModal({
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!token) {
-      onUnauthorized();
-      return;
-    }
     if (!target || !modalContext || modalContext.kind === "stale") {
       setModalError("Đơn hoặc món đã thay đổi trạng thái. Vui lòng đóng và tải lại.");
       return;
@@ -121,13 +115,13 @@ export function StaffCancelOrderModal({
     setModalError(null);
     try {
       if (modalContext.kind === "order") {
-        await updateStaffOrderStatus(token, modalContext.order.id, {
+        await updateStaffOrderStatus(modalContext.order.id, {
           action: modalContext.mode,
           cancelReason: trimmedReason,
           expectedStatus: modalContext.order.status,
         });
       } else {
-        await updateStaffOrderItemStatus(token, modalContext.item.id, {
+        await updateStaffOrderItemStatus(modalContext.item.id, {
           status: "CANCELLED",
           cancelReason: trimmedReason,
           expectedStatus: modalContext.item.status,

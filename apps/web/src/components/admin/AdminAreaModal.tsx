@@ -8,7 +8,6 @@ export type AreaModalTarget = { mode: "create" } | { mode: "edit"; areaId: strin
 
 interface AdminAreaModalProps {
   target: AreaModalTarget;
-  token: string;
   areas: AdminAreaInfo[];
   onClose: () => void;
   onRefresh: () => Promise<void>;
@@ -19,7 +18,6 @@ interface AdminAreaModalProps {
 
 export function AdminAreaModal({
   target,
-  token,
   areas,
   onClose,
   onRefresh,
@@ -80,7 +78,7 @@ export function AdminAreaModal({
     setAreaSubmitting(true);
     try {
       if (target?.mode === "edit") {
-        await updateAdminArea(token, target.areaId, {
+        await updateAdminArea(target.areaId, {
           name: trimmedName,
           sortOrder: sortParsed.value,
           isActive: areaIsActive,
@@ -89,7 +87,7 @@ export function AdminAreaModal({
         onClose();
         onSuccess(`Đã cập nhật khu vực "${trimmedName}".`);
       } else {
-        await createAdminArea(token, {
+        await createAdminArea({
           name: trimmedName,
           sortOrder: sortParsed.value,
           isActive: areaIsActive,

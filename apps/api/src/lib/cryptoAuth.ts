@@ -7,17 +7,19 @@
  *   email enumeration via login response latency.
  * - Provides SHA-256 + `crypto.timingSafeEqual` string equality (`safeEqualStrings`) for
  *   comparing table `session_pin` values without leaking length or throwing `RangeError`.
- * - Signs and verifies HS256 staff JWTs.
+ * - Signs and verifies HS256 staff JWTs with mandatory `ver` (`users.token_version`) revocation claim.
  *
  * Flow:
- * - Login -> `verifyPassword` (existing user) or `verifyDummyPassword` (unknown email) -> `signStaffJwt`.
- * - Authenticated request -> `verifyStaffJwt` -> DB active-user check in `staff.service.ts`.
+ * - Login / password change -> `verifyPassword` (existing user) or `verifyDummyPassword` (unknown email) -> `signStaffJwt`.
+ * - Authenticated request -> `verifyStaffJwt` -> DB active-user & `token_version` check in `staff.service.ts`.
  * - Guest PIN fallback -> `safeEqualStrings(inputPin, storedPin)`.
  *
  * Key Invariants / Edge Cases:
  * - `verifyDummyPassword` always runs a real `crypto.scrypt` derivation and always returns `false`.
  * - `safeEqualStrings` hashes both strings to fixed 32-byte SHA-256 digests before calling
  *   `crypto.timingSafeEqual`, so inputs of different lengths never throw or leak length timing.
+ * - `verifyStaffJwt` strictly requires `ver` to be an integer >= 1 so legacy pre-SPEC-009 tokens
+ *   without a version claim are rejected immediately (`null` -> `401 AUTH_REQUIRED`).
  */
 
 import crypto from "node:crypto";
@@ -35,6 +37,7 @@ export interface StaffJwtClaims {
   sub: string;
   storeId: string;
   role: UserRole;
+  ver: number;
 }
 
 export interface StaffJwtPayload extends StaffJwtClaims {
@@ -134,7 +137,8 @@ function signHmacSha256(unsignedToken: string, secret: string): Buffer {
 }
 
 /**
- * Signs an HS256 JWT for an authenticated staff user.
+ * Signs an HS256 JWT for an authenticated staff user, embedding the user's current
+ * `ver` (`users.token_version`) for instant server-side revocation.
  */
 export function signStaffJwt(
   claims: StaffJwtClaims,
@@ -142,6 +146,9 @@ export function signStaffJwt(
   ttlSeconds = STAFF_JWT_TTL_SECONDS,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): { token: string; expiresAt: string } {
+  if (!Number.isInteger(claims.ver) || claims.ver < 1) {
+    throw new Error("JWT claim 'ver' must be a positive integer.");
+  }
   const iat = nowSeconds;
   const exp = iat + ttlSeconds;
   const headerSegment = encodeBase64Url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
@@ -150,6 +157,7 @@ export function signStaffJwt(
       sub: claims.sub,
       storeId: claims.storeId,
       role: claims.role,
+      ver: claims.ver,
       iat,
       exp,
     }),
@@ -230,6 +238,9 @@ export function verifyStaffJwt(
     typeof record.storeId !== "string" ||
     record.storeId.length === 0 ||
     !isUserRole(record.role) ||
+    typeof record.ver !== "number" ||
+    !Number.isInteger(record.ver) ||
+    record.ver < 1 ||
     typeof record.iat !== "number" ||
     typeof record.exp !== "number" ||
     !Number.isFinite(record.iat) ||
@@ -246,6 +257,7 @@ export function verifyStaffJwt(
     sub: record.sub,
     storeId: record.storeId,
     role: record.role,
+    ver: record.ver,
     iat: record.iat,
     exp: record.exp,
   };

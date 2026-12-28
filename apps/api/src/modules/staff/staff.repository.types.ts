@@ -17,9 +17,21 @@ import type {
   VietQrConfig,
 } from "@ordering-at-table/shared";
 
-export interface StaffUserRecord extends StaffUserInfo {
+export interface StaffAuthUserRecord extends StaffUserInfo {
+  tokenVersion: number;
+}
+
+export interface StaffUserRecord extends StaffAuthUserRecord {
   passwordHash: string;
 }
+
+export type IncrementTokenVersionResult =
+  | { ok: true; tokenVersion: number }
+  | { ok: false; reason: "NOT_FOUND_OR_INACTIVE" };
+
+export type ChangeUserPasswordResult =
+  | { ok: true; user: StaffAuthUserRecord }
+  | { ok: false; reason: "TOKEN_VERSION_CONFLICT_OR_INACTIVE" };
 
 export interface StaffTableBoardRow {
   id: string;
@@ -136,7 +148,13 @@ export type ResolveServiceRequestResult =
 
 export interface StaffRepository {
   findUserByEmail(normalizedEmail: string): Promise<StaffUserRecord | null>;
-  findUserById(userId: string): Promise<StaffUserInfo | null>;
+  findUserById(userId: string): Promise<StaffAuthUserRecord | null>;
+  incrementTokenVersion(userId: string): Promise<IncrementTokenVersionResult>;
+  changeUserPassword(input: {
+    userId: string;
+    passwordHash: string;
+    expectedTokenVersion: number;
+  }): Promise<ChangeUserPasswordResult>;
   getBoardSnapshot(storeId: string, includeHistory: boolean): Promise<StaffBoardSnapshotData>;
   transitionOrderStatusInTransaction(input: {
     storeId: string;

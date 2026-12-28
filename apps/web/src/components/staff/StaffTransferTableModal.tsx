@@ -7,7 +7,6 @@ import { ModalDialog } from "../ModalDialog.js";
 interface StaffTransferTableModalProps {
   sessionId: string | null;
   tables: readonly StaffTableStatusCard[];
-  token: string | null;
   onClose: () => void;
   onUnauthorized: () => void;
   onSuccess: (notice: string) => Promise<void>;
@@ -17,7 +16,6 @@ interface StaffTransferTableModalProps {
 export function StaffTransferTableModal({
   sessionId,
   tables,
-  token,
   onClose,
   onUnauthorized,
   onSuccess,
@@ -65,10 +63,6 @@ export function StaffTransferTableModal({
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!token) {
-      onUnauthorized();
-      return;
-    }
     if (!sessionId || !sourceTable) {
       setTransferError("Phiên bàn vừa đóng hoặc không còn hoạt động.");
       return;
@@ -81,7 +75,7 @@ export function StaffTransferTableModal({
     setSubmitting(true);
     setTransferError(null);
     try {
-      const result = await transferStaffSessionTable(token, sessionId, {
+      const result = await transferStaffSessionTable(sessionId, {
         targetTableId: effectiveTargetTableId,
       });
       onClose();

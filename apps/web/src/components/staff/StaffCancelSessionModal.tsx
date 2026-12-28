@@ -11,7 +11,6 @@ import { ModalDialog } from "../ModalDialog.js";
 interface StaffCancelSessionModalProps {
   sessionId: string | null;
   tables: readonly StaffTableStatusCard[];
-  token: string | null;
   onClose: () => void;
   onUnauthorized: () => void;
   onSuccess: (notice: string) => Promise<void>;
@@ -21,7 +20,6 @@ interface StaffCancelSessionModalProps {
 export function StaffCancelSessionModal({
   sessionId,
   tables,
-  token,
   onClose,
   onUnauthorized,
   onSuccess,
@@ -52,10 +50,6 @@ export function StaffCancelSessionModal({
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!token) {
-      onUnauthorized();
-      return;
-    }
     if (!sessionId || !sourceTable) {
       setErrorMessage("Phiên bàn vừa đóng hoặc không còn hoạt động.");
       return;
@@ -73,7 +67,7 @@ export function StaffCancelSessionModal({
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const result = await cancelStaffSession(token, sessionId, {
+      const result = await cancelStaffSession(sessionId, {
         cancelReason: trimmedReason,
       });
       onClose();

@@ -33,6 +33,11 @@ export interface StaffMeResponse {
   user: StaffUserInfo;
 }
 
+export interface StaffLogoutResponse {
+  ok: true;
+  allDevices: boolean;
+}
+
 export interface StaffOrderItemInfo {
   id: string;
   orderId: string;

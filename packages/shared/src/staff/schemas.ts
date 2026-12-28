@@ -11,6 +11,8 @@ export const STAFF_POLL_INTERVAL_MS = 5_000;
 export const CANCEL_REASON_MAX_LENGTH = 200;
 export const STAFF_HISTORY_LIMIT = 50;
 export const STAFF_JWT_TTL_SECONDS = 43_200;
+export const STAFF_PASSWORD_MIN_LENGTH = 8;
+export const STAFF_PASSWORD_MAX_LENGTH = 200;
 export const STAFF_LOGIN_RATE_LIMIT_MAX_FAILURES = 5;
 export const STAFF_LOGIN_IP_RATE_LIMIT_MAX_FAILURES = 20;
 export const STAFF_LOGIN_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -56,9 +58,30 @@ export const staffLoginBodySchema = z.object({
     .max(255)
     .email()
     .transform((value) => value.toLowerCase()),
-  password: z.string().min(1).max(200),
+  password: z.string().min(1).max(STAFF_PASSWORD_MAX_LENGTH),
 });
 export type StaffLoginBody = z.infer<typeof staffLoginBodySchema>;
+
+export const staffLogoutBodySchema = z.object({
+  allDevices: z.boolean().default(false),
+});
+export type StaffLogoutBody = z.infer<typeof staffLogoutBodySchema>;
+
+export const staffChangePasswordBodySchema = z
+  .object({
+    currentPassword: z.string().min(1).max(STAFF_PASSWORD_MAX_LENGTH),
+    newPassword: z.string().min(STAFF_PASSWORD_MIN_LENGTH).max(STAFF_PASSWORD_MAX_LENGTH),
+  })
+  .superRefine((value, ctx) => {
+    if (value.newPassword === value.currentPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Mật khẩu mới phải khác mật khẩu hiện tại.",
+        path: ["newPassword"],
+      });
+    }
+  });
+export type StaffChangePasswordBody = z.infer<typeof staffChangePasswordBodySchema>;
 
 export const staffBoardQuerySchema = z.object({
   includeHistory: z

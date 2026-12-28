@@ -13,6 +13,7 @@ import {
   type StaffCancelSessionResponse,
   type StaffCheckoutSessionResponse,
   type StaffLoginResponse,
+  type StaffLogoutResponse,
   type StaffMenuAvailabilityResponse,
   type StaffOrderInfo,
   type StaffOrderItemInfo,
@@ -35,6 +36,7 @@ import {
 } from "@ordering-at-table/shared";
 import { describe, expect, it, vi } from "vitest";
 import { buildApp } from "../../app.js";
+import { STAFF_SESSION_COOKIE_NAME } from "../../lib/authCookie.js";
 import { hashPassword } from "../../lib/cryptoAuth.js";
 import type {
   GuestRepository,
@@ -152,7 +154,7 @@ interface InMemoryModifierOptionRecord {
   sortOrder: number;
 }
 
-async function createTestHarness() {
+async function createTestHarness(options?: { cookieSecure?: boolean; corsOrigin?: string }) {
   const adminHash = await hashPassword("AdminPass123!");
   const staffHash = await hashPassword("StaffPass123!");
   const disabledHash = await hashPassword("DisabledPass123!");
@@ -165,6 +167,7 @@ async function createTestHarness() {
       passwordHash: adminHash,
       fullName: "Admin Bếp Nhà",
       role: "ADMIN",
+      tokenVersion: 1,
       isActive: true,
     },
     {
@@ -174,6 +177,7 @@ async function createTestHarness() {
       passwordHash: staffHash,
       fullName: "Staff Bếp Nhà",
       role: "STAFF",
+      tokenVersion: 1,
       isActive: true,
     },
     {
@@ -183,6 +187,7 @@ async function createTestHarness() {
       passwordHash: disabledHash,
       fullName: "Locked User",
       role: "STAFF",
+      tokenVersion: 1,
       isActive: false,
     },
     {
@@ -192,6 +197,7 @@ async function createTestHarness() {
       passwordHash: staffHash,
       fullName: "Other Store Staff",
       role: "STAFF",
+      tokenVersion: 1,
       isActive: true,
     },
   ];
@@ -619,7 +625,29 @@ async function createTestHarness() {
         return null;
       }
       const { passwordHash: _ignored, ...info } = user;
-      return info;
+      return { ...info };
+    },
+
+    async incrementTokenVersion(userId) {
+      const user = users.find((u) => u.id === userId && u.isActive);
+      if (!user) {
+        return { ok: false, reason: "NOT_FOUND_OR_INACTIVE" };
+      }
+      user.tokenVersion += 1;
+      return { ok: true, tokenVersion: user.tokenVersion };
+    },
+
+    async changeUserPassword(input) {
+      const user = users.find(
+        (u) => u.id === input.userId && u.isActive && u.tokenVersion === input.expectedTokenVersion,
+      );
+      if (!user) {
+        return { ok: false, reason: "TOKEN_VERSION_CONFLICT_OR_INACTIVE" };
+      }
+      user.passwordHash = input.passwordHash;
+      user.tokenVersion += 1;
+      const { passwordHash: _ignored, ...info } = user;
+      return { ok: true, user: { ...info } };
     },
 
     async getBoardSnapshot(storeId, includeHistory): Promise<StaffBoardSnapshotData> {
@@ -1383,6 +1411,8 @@ async function createTestHarness() {
     guestRepository,
     staffRepository,
     jwtSecret: "test-jwt-secret-with-at-least-32-characters",
+    cookieSecure: options?.cookieSecure,
+    corsOrigin: options?.corsOrigin,
   });
 
   async function loginAs(email: string, password: string): Promise<string> {
@@ -2214,6 +2244,423 @@ describe("Staff Auth & Kitchen Board API (SPEC-003)", () => {
         payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
       });
       expect(blockedAfterSuccess.statusCode).toBe(429);
+    } finally {
+      await app2.close();
+    }
+  });
+
+  it("SPEC-009 AC-1..AC-4: issues HttpOnly cookie, enforces cookie-first precedence, and blocks CSRF on cookie mutations & login", async () => {
+    const { app, users } = await createTestHarness({
+      cookieSecure: true,
+      corsOrigin: "https://order.bepnha.vn,http://localhost:5173",
+    });
+
+    try {
+      // Login CSRF: evil Origin or Referer -> 403 FORBIDDEN
+      const evilLoginOrigin = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        headers: { origin: "https://evil.attacker.example" },
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      expect(evilLoginOrigin.statusCode).toBe(403);
+      expect(evilLoginOrigin.json<StaffApiErrorResponse>().error).toMatchObject({
+        code: "FORBIDDEN",
+        details: { reason: "CSRF_ORIGIN_MISMATCH" },
+      });
+
+      const evilLoginReferer = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        headers: { referer: "https://evil.attacker.example/login" },
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      expect(evilLoginReferer.statusCode).toBe(403);
+
+      // Valid browser login sets HttpOnly; SameSite=Lax; Secure cookie and omits tokenVersion/passwordHash
+      const loginRes = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        headers: { origin: "https://order.bepnha.vn" },
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      expect(loginRes.statusCode).toBe(200);
+      const loginBody = loginRes.json<StaffLoginResponse>();
+      expect(loginBody.accessToken).toBeTruthy();
+      expect("tokenVersion" in loginBody.user).toBe(false);
+      expect("passwordHash" in loginBody.user).toBe(false);
+
+      const setCookieHeader = loginRes.headers["set-cookie"];
+      expect(setCookieHeader).toBe(
+        `${STAFF_SESSION_COOKIE_NAME}=${loginBody.accessToken}; Path=/api; HttpOnly; SameSite=Lax; Max-Age=43200; Secure`,
+      );
+      const cookiePair = `${STAFF_SESSION_COOKIE_NAME}=${loginBody.accessToken}`;
+
+      // Cookie-only GET /me works and never leaks tokenVersion
+      const cookieMe = await app.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: { cookie: cookiePair },
+      });
+      expect(cookieMe.statusCode).toBe(200);
+      expect("tokenVersion" in cookieMe.json<{ user: Record<string, unknown> }>().user).toBe(false);
+
+      // Bearer-only GET /me still works as fallback
+      const bearerMe = await app.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: { authorization: `Bearer ${loginBody.accessToken}` },
+      });
+      expect(bearerMe.statusCode).toBe(200);
+
+      // Cookie precedence: invalid cookie + valid Bearer -> 401 (does NOT fall back to Bearer)
+      const badCookieWithGoodBearer = await app.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: {
+          cookie: `${STAFF_SESSION_COOKIE_NAME}=invalid.jwt.token`,
+          authorization: `Bearer ${loginBody.accessToken}`,
+        },
+      });
+      expect(badCookieWithGoodBearer.statusCode).toBe(401);
+      expect(badCookieWithGoodBearer.json<StaffApiErrorResponse>().error.code).toBe(
+        "AUTH_REQUIRED",
+      );
+
+      // Duplicate session cookie (cookie tossing) -> 401 even with valid Bearer
+      const dupCookieRes = await app.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: {
+          cookie: `${cookiePair}; ${cookiePair}`,
+          authorization: `Bearer ${loginBody.accessToken}`,
+        },
+      });
+      expect(dupCookieRes.statusCode).toBe(401);
+
+      // Cookie mutation CSRF checks: missing Origin+Referer, evil Origin, Origin: null -> 403
+      for (const badHeaders of [
+        {},
+        { origin: "https://evil.attacker.example" },
+        { origin: "null" },
+        { origin: "null", referer: "https://order.bepnha.vn/staff" },
+        { referer: "https://evil.attacker.example/csrf" },
+      ]) {
+        const csrfRes = await app.inject({
+          method: "PATCH",
+          url: `/api/staff/menu-items/${ITEM_1_ID}/availability`,
+          headers: { cookie: cookiePair, ...badHeaders },
+          payload: { isAvailable: false },
+        });
+        expect(csrfRes.statusCode).toBe(403);
+        expect(csrfRes.json<StaffApiErrorResponse>().error).toMatchObject({
+          code: "FORBIDDEN",
+          details: { reason: "CSRF_ORIGIN_MISMATCH" },
+        });
+      }
+
+      // Cookie mutation with exact allowlisted Origin -> 200
+      const okOriginMut = await app.inject({
+        method: "PATCH",
+        url: `/api/staff/menu-items/${ITEM_1_ID}/availability`,
+        headers: { cookie: cookiePair, origin: "https://order.bepnha.vn" },
+        payload: { isAvailable: false },
+      });
+      expect(okOriginMut.statusCode).toBe(200);
+
+      // Cookie mutation with fallback Referer (no Origin) -> 200
+      const okRefererMut = await app.inject({
+        method: "PATCH",
+        url: `/api/staff/menu-items/${ITEM_1_ID}/availability`,
+        headers: { cookie: cookiePair, referer: "http://localhost:5173/staff" },
+        payload: { isAvailable: true },
+      });
+      expect(okRefererMut.statusCode).toBe(200);
+
+      // Cookie mutation with same-origin Host (no allowlist match needed) -> 200
+      const okSameOriginMut = await app.inject({
+        method: "PATCH",
+        url: `/api/staff/menu-items/${ITEM_1_ID}/availability`,
+        headers: {
+          cookie: cookiePair,
+          host: "staff.internal:8080",
+          origin: "http://staff.internal:8080",
+        },
+        payload: { isAvailable: false },
+      });
+      expect(okSameOriginMut.statusCode).toBe(200);
+
+      // Bearer-only mutation without Origin/Referer -> 200
+      const okBearerMut = await app.inject({
+        method: "PATCH",
+        url: `/api/staff/menu-items/${ITEM_1_ID}/availability`,
+        headers: { authorization: `Bearer ${loginBody.accessToken}` },
+        payload: { isAvailable: true },
+      });
+      expect(okBearerMut.statusCode).toBe(200);
+
+      // Bumping DB token_version immediately revokes BOTH Cookie and Bearer
+      const staffUser = users.find((u) => u.id === USER_STAFF_ID);
+      expect(staffUser).toBeDefined();
+      if (staffUser) staffUser.tokenVersion += 1;
+
+      const revokedCookie = await app.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: { cookie: cookiePair },
+      });
+      expect(revokedCookie.statusCode).toBe(401);
+
+      const revokedBearer = await app.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: { authorization: `Bearer ${loginBody.accessToken}` },
+      });
+      expect(revokedBearer.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("SPEC-009 AC-6: handles POST /api/staff/auth/logout for single-device and all-devices revocation", async () => {
+    const { app, users } = await createTestHarness({
+      cookieSecure: false,
+      corsOrigin: "http://localhost:5173",
+    });
+
+    try {
+      const loginRes = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      const tokenA = loginRes.json<StaffLoginResponse>().accessToken;
+      const cookieA = `${STAFF_SESSION_COOKIE_NAME}=${tokenA}`;
+
+      // Logout CSRF: sending session cookie without valid Origin/Referer -> 403 (even for allDevices: false)
+      const logoutCsrf = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/logout",
+        headers: { cookie: cookieA, origin: "https://evil.example" },
+        payload: { allDevices: false },
+      });
+      expect(logoutCsrf.statusCode).toBe(403);
+      expect(logoutCsrf.headers["set-cookie"]).toBeUndefined();
+
+      // Default logout (empty body, expired/broken cookie) -> idempotent 200 + clear cookie, no version bump
+      const staffRecord = users.find((u) => u.id === USER_STAFF_ID);
+      expect(staffRecord?.tokenVersion).toBe(1);
+
+      const expiredLogout = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/logout",
+        headers: {
+          cookie: `${STAFF_SESSION_COOKIE_NAME}=expired.or.revoked`,
+          origin: "http://localhost:5173",
+        },
+      });
+      expect(expiredLogout.statusCode).toBe(200);
+      expect(expiredLogout.json<StaffLogoutResponse>()).toEqual({ ok: true, allDevices: false });
+      expect(expiredLogout.headers["set-cookie"]).toBe(
+        `${STAFF_SESSION_COOKIE_NAME}=; Path=/api; HttpOnly; SameSite=Lax; Max-Age=0`,
+      );
+      expect(staffRecord?.tokenVersion).toBe(1);
+
+      // Token A still works after single-device logout
+      const stillValid = await app.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      expect(stillValid.statusCode).toBe(200);
+
+      // allDevices: true without auth -> 401 AUTH_REQUIRED and does NOT bump token_version
+      const unauthLogoutAll = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/logout",
+        payload: { allDevices: true },
+      });
+      expect(unauthLogoutAll.statusCode).toBe(401);
+      expect(unauthLogoutAll.json<StaffApiErrorResponse>().error.code).toBe("AUTH_REQUIRED");
+      expect(staffRecord?.tokenVersion).toBe(1);
+
+      // allDevices: true with valid Cookie + Origin -> 200, clears cookie, bumps token_version -> revokes tokenA
+      const logoutAllRes = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/logout",
+        headers: { cookie: cookieA, origin: "http://localhost:5173" },
+        payload: { allDevices: true },
+      });
+      expect(logoutAllRes.statusCode).toBe(200);
+      expect(logoutAllRes.json<StaffLogoutResponse>()).toEqual({ ok: true, allDevices: true });
+      expect(logoutAllRes.headers["set-cookie"]).toBe(
+        `${STAFF_SESSION_COOKIE_NAME}=; Path=/api; HttpOnly; SameSite=Lax; Max-Age=0`,
+      );
+      expect(staffRecord?.tokenVersion).toBe(2);
+
+      // Previously issued Cookie & Bearer are now rejected immediately
+      const revokedAfterAll = await app.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      expect(revokedAfterAll.statusCode).toBe(401);
+
+      // Revoked token cannot call logout allDevices: true again
+      const revokedLogoutAll = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/logout",
+        headers: { authorization: `Bearer ${tokenA}` },
+        payload: { allDevices: true },
+      });
+      expect(revokedLogoutAll.statusCode).toBe(401);
+      expect(staffRecord?.tokenVersion).toBe(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("SPEC-009 AC-7: validates, rate-limits, rotates cookie atomically, and revokes old tokens on POST /api/staff/auth/change-password", async () => {
+    const { app } = await createTestHarness({
+      cookieSecure: false,
+      corsOrigin: "http://localhost:5173",
+    });
+
+    try {
+      const loginRes = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      const oldToken = loginRes.json<StaffLoginResponse>().accessToken;
+      const oldCookie = `${STAFF_SESSION_COOKIE_NAME}=${oldToken}`;
+
+      // Validation errors -> 400 VALIDATION_ERROR
+      const shortNewPass = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/change-password",
+        headers: { cookie: oldCookie, origin: "http://localhost:5173" },
+        payload: { currentPassword: "StaffPass123!", newPassword: "short" },
+      });
+      expect(shortNewPass.statusCode).toBe(400);
+      expect(shortNewPass.json<StaffApiErrorResponse>().error.code).toBe("VALIDATION_ERROR");
+
+      const samePass = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/change-password",
+        headers: { cookie: oldCookie, origin: "http://localhost:5173" },
+        payload: { currentPassword: "StaffPass123!", newPassword: "StaffPass123!" },
+      });
+      expect(samePass.statusCode).toBe(400);
+      expect(samePass.json<StaffApiErrorResponse>().error.code).toBe("VALIDATION_ERROR");
+
+      // Wrong currentPassword -> 401 INVALID_CREDENTIALS, rate limited after 5 failures -> 429
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const wrongCurrent = await app.inject({
+          method: "POST",
+          url: "/api/staff/auth/change-password",
+          headers: { cookie: oldCookie, origin: "http://localhost:5173" },
+          payload: { currentPassword: "WrongCurrent1!", newPassword: "NewStrongPass99!" },
+        });
+        expect(wrongCurrent.statusCode).toBe(401);
+        expect(wrongCurrent.json<StaffApiErrorResponse>().error.code).toBe("INVALID_CREDENTIALS");
+      }
+
+      const rateLimitedChange = await app.inject({
+        method: "POST",
+        url: "/api/staff/auth/change-password",
+        headers: { cookie: oldCookie, origin: "http://localhost:5173" },
+        payload: { currentPassword: "StaffPass123!", newPassword: "NewStrongPass99!" },
+      });
+      expect(rateLimitedChange.statusCode).toBe(429);
+      expect(rateLimitedChange.json<StaffApiErrorResponse>().error.code).toBe("TOO_MANY_REQUESTS");
+      expect(Number(rateLimitedChange.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    } finally {
+      await app.close();
+    }
+
+    // Fresh harness for atomic concurrent race + full password rotation verification
+    const { app: app2 } = await createTestHarness({
+      cookieSecure: false,
+      corsOrigin: "http://localhost:5173",
+    });
+    try {
+      const loginRes = await app2.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      const oldToken = loginRes.json<StaffLoginResponse>().accessToken;
+      const oldCookie = `${STAFF_SESSION_COOKIE_NAME}=${oldToken}`;
+
+      // Two concurrent valid change-password requests racing with token_version=1 -> 1 wins (200), 1 fails (401 AUTH_REQUIRED)
+      const [resA, resB] = await Promise.all([
+        app2.inject({
+          method: "POST",
+          url: "/api/staff/auth/change-password",
+          headers: { cookie: oldCookie, origin: "http://localhost:5173" },
+          payload: { currentPassword: "StaffPass123!", newPassword: "RotatedPassA123!" },
+        }),
+        app2.inject({
+          method: "POST",
+          url: "/api/staff/auth/change-password",
+          headers: { cookie: oldCookie, origin: "http://localhost:5173" },
+          payload: { currentPassword: "StaffPass123!", newPassword: "RotatedPassB123!" },
+        }),
+      ]);
+
+      const statuses = [resA.statusCode, resB.statusCode].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 401]);
+
+      const winnerRes = resA.statusCode === 200 ? resA : resB;
+      const loserRes = resA.statusCode === 200 ? resB : resA;
+      const winningPassword = resA.statusCode === 200 ? "RotatedPassA123!" : "RotatedPassB123!";
+
+      expect(loserRes.json<StaffApiErrorResponse>().error.code).toBe("AUTH_REQUIRED");
+
+      const winnerBody = winnerRes.json<StaffLoginResponse>();
+      expect("tokenVersion" in winnerBody.user).toBe(false);
+      expect(winnerRes.headers["set-cookie"]).toBe(
+        `${STAFF_SESSION_COOKIE_NAME}=${winnerBody.accessToken}; Path=/api; HttpOnly; SameSite=Lax; Max-Age=43200`,
+      );
+
+      // Old cookie & old Bearer are immediately revoked
+      const oldCookieCheck = await app2.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: { cookie: oldCookie },
+      });
+      expect(oldCookieCheck.statusCode).toBe(401);
+
+      const oldBearerCheck = await app2.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: { authorization: `Bearer ${oldToken}` },
+      });
+      expect(oldBearerCheck.statusCode).toBe(401);
+
+      // New cookie works seamlessly
+      const newCookieCheck = await app2.inject({
+        method: "GET",
+        url: "/api/staff/auth/me",
+        headers: { cookie: `${STAFF_SESSION_COOKIE_NAME}=${winnerBody.accessToken}` },
+      });
+      expect(newCookieCheck.statusCode).toBe(200);
+
+      // Old password login fails; winning new password login succeeds
+      const oldPassLogin = await app2.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "staff@bepnha.local", password: "StaffPass123!" },
+      });
+      expect(oldPassLogin.statusCode).toBe(401);
+
+      const newPassLogin = await app2.inject({
+        method: "POST",
+        url: "/api/staff/auth/login",
+        payload: { email: "staff@bepnha.local", password: winningPassword },
+      });
+      expect(newPassLogin.statusCode).toBe(200);
     } finally {
       await app2.close();
     }

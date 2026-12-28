@@ -7,6 +7,7 @@ import type {
   StaffUserInfo,
 } from "@ordering-at-table/shared";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { StaffChangePasswordModal } from "../components/StaffChangePasswordModal.js";
 import { StaffAvailabilityTab } from "../components/staff/StaffAvailabilityTab.js";
 import { StaffBoardHeader, type StaffTabKey } from "../components/staff/StaffBoardHeader.js";
 import { StaffCancelOrderModal } from "../components/staff/StaffCancelOrderModal.js";
@@ -20,7 +21,7 @@ import { StaffRequestsTab } from "../components/staff/StaffRequestsTab.js";
 import { StaffTablesTab } from "../components/staff/StaffTablesTab.js";
 import { StaffTransferTableModal } from "../components/staff/StaffTransferTableModal.js";
 import { useStaffBoard } from "../hooks/useStaffBoard.js";
-import { clearStoredStaffToken } from "../lib/staffApi.js";
+import { staffLogout } from "../lib/staffApi.js";
 import { type StaffCancelModalTarget, groupTablesByArea } from "../lib/staffView.js";
 
 interface StaffBoardPageProps {
@@ -42,7 +43,6 @@ export function StaffBoardPage({
 }: StaffBoardPageProps) {
   const [activeTab, setActiveTab] = useState<StaffTabKey>("orders");
   const {
-    token,
     currentUser,
     includeHistory,
     boardData,
@@ -79,6 +79,7 @@ export function StaffBoardPage({
   );
   const [transferSessionId, setTransferSessionId] = useState<string | null>(null);
   const [cancelSessionId, setCancelSessionId] = useState<string | null>(null);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
 
   useEffect(() => {
     if (activeTab === "availability" && menuAvailability === null) {
@@ -90,9 +91,20 @@ export function StaffBoardPage({
   const closeCheckoutModal = useCallback(() => setCheckoutModalRequest(null), []);
   const closeTransferModal = useCallback(() => setTransferSessionId(null), []);
   const closeCancelSessionModal = useCallback(() => setCancelSessionId(null), []);
+  const closeAccountModal = useCallback(() => setAccountModalOpen(false), []);
   const triggerBoardRefresh = useCallback(() => {
     void loadBoard();
   }, [loadBoard]);
+
+  const handleLogoutCurrentDevice = useCallback(async () => {
+    try {
+      await staffLogout({ allDevices: false });
+    } catch {
+      // Navigate back to login even if the logout request fails due to transient network error (AC-10).
+    } finally {
+      handleUnauthorized();
+    }
+  }, [handleUnauthorized]);
 
   const handleSessionModalSuccess = useCallback(
     async (notice: string) => {
@@ -176,9 +188,9 @@ export function StaffBoardPage({
         }}
         onNavigateAdmin={onNavigateAdmin}
         onNavigateHome={onNavigateHome}
+        onOpenAccountModal={() => setAccountModalOpen(true)}
         onLogout={() => {
-          clearStoredStaffToken();
-          onRequireLogin();
+          void handleLogoutCurrentDevice();
         }}
         onSelectTab={setActiveTab}
       />
@@ -256,7 +268,6 @@ export function StaffBoardPage({
       <StaffCancelOrderModal
         target={cancelModalTarget}
         orders={boardData?.orders ?? []}
-        token={token}
         onClose={closeCancelModal}
         onUnauthorized={handleUnauthorized}
         onSuccess={loadBoard}
@@ -265,7 +276,6 @@ export function StaffBoardPage({
 
       <StaffCheckoutBillModal
         request={checkoutModalRequest}
-        token={token}
         onClose={closeCheckoutModal}
         onUnauthorized={handleUnauthorized}
         onSuccess={handleSessionModalSuccess}
@@ -275,7 +285,6 @@ export function StaffBoardPage({
       <StaffTransferTableModal
         sessionId={transferSessionId}
         tables={boardData?.tables ?? []}
-        token={token}
         onClose={closeTransferModal}
         onUnauthorized={handleUnauthorized}
         onSuccess={handleSessionModalSuccess}
@@ -285,11 +294,17 @@ export function StaffBoardPage({
       <StaffCancelSessionModal
         sessionId={cancelSessionId}
         tables={boardData?.tables ?? []}
-        token={token}
         onClose={closeCancelSessionModal}
         onUnauthorized={handleUnauthorized}
         onSuccess={handleSessionModalSuccess}
         onRefreshBoard={triggerBoardRefresh}
+      />
+
+      <StaffChangePasswordModal
+        open={accountModalOpen}
+        onClose={closeAccountModal}
+        onPasswordChanged={setBoardNotice}
+        onAuthExpired={handleUnauthorized}
       />
     </div>
   );

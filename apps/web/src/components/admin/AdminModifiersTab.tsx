@@ -6,7 +6,6 @@ import { AdminModifierGroupModal, type GroupModalTarget } from "./AdminModifierG
 import { AdminModifierOptionModal, type OptionModalTarget } from "./AdminModifierOptionModal.js";
 
 interface AdminModifiersTabProps {
-  token: string;
   menuData: AdminMenuResponse;
   onRefresh: () => Promise<void>;
   onSuccess: (message: string) => void;
@@ -15,7 +14,6 @@ interface AdminModifiersTabProps {
 }
 
 export function AdminModifiersTab({
-  token,
   menuData,
   onRefresh,
   onSuccess,
@@ -160,7 +158,6 @@ export function AdminModifiersTab({
 
       <AdminModifierGroupModal
         target={groupModal}
-        token={token}
         modifierGroups={menuData.modifierGroups}
         onClose={() => setGroupModal(null)}
         onRefresh={onRefresh}
@@ -171,7 +168,6 @@ export function AdminModifiersTab({
 
       <AdminModifierOptionModal
         target={optionModal}
-        token={token}
         modifierGroups={menuData.modifierGroups}
         onClose={() => setOptionModal(null)}
         onRefresh={onRefresh}
@@ -182,7 +178,6 @@ export function AdminModifiersTab({
 
       <AdminModifierDeleteModal
         target={deleteTarget}
-        token={token}
         modifierGroups={menuData.modifierGroups}
         onClose={() => setDeleteTarget(null)}
         onRefresh={onRefresh}

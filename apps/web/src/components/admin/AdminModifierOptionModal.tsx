@@ -51,7 +51,6 @@ function validateModifierOptionForm(input: {
 
 interface AdminModifierOptionModalProps {
   target: OptionModalTarget;
-  token: string;
   modifierGroups: AdminModifierGroupInfo[];
   onClose: () => void;
   onRefresh: () => Promise<void>;
@@ -62,7 +61,6 @@ interface AdminModifierOptionModalProps {
 
 export function AdminModifierOptionModal({
   target,
-  token,
   modifierGroups,
   onClose,
   onRefresh,
@@ -140,12 +138,12 @@ export function AdminModifierOptionModal({
     setOptionSubmitting(true);
     try {
       if (target.mode === "edit") {
-        await updateAdminModifierOption(token, target.optionId, validated.payload);
+        await updateAdminModifierOption(target.optionId, validated.payload);
         await onRefresh();
         onClose();
         onSuccess(`Đã cập nhật tùy chọn "${validated.payload.name}".`);
       } else {
-        await createAdminModifierOption(token, {
+        await createAdminModifierOption({
           groupId: target.groupId,
           ...validated.payload,
         });

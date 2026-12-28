@@ -45,12 +45,19 @@ function handleAdminRouteError(reply: FastifyReply, error: unknown): FastifyRepl
   return sendRouteError(reply, error, { mapErrorCode: mapAdminErrorCode });
 }
 
+export interface AdminRoutesOptions {
+  allowedOrigins: ReadonlySet<string>;
+}
+
 export function registerAdminRoutes(
   app: FastifyInstance,
   adminService: AdminService,
   authenticator: StaffTokenAuthenticator,
+  options: AdminRoutesOptions,
 ): void {
-  const requireStaffAuth = createStaffAuthGuard(authenticator);
+  const requireStaffAuth = createStaffAuthGuard(authenticator, {
+    allowedOrigins: options.allowedOrigins,
+  });
   const requireAdminRole = requireRoles("ADMIN");
 
   app.register(async (adminApp) => {

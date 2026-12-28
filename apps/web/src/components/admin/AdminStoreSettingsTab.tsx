@@ -31,7 +31,6 @@ import {
 } from "./adminStoreSettingsForm.js";
 
 interface AdminStoreSettingsTabProps {
-  token: string;
   store: AdminStoreSettingsInfo;
   onUpdated: (updated: AdminStoreSettingsInfo) => void;
   onSuccess: (message: string) => void;
@@ -46,7 +45,6 @@ interface AdminStoreSettingsTabProps {
  *   3. VAT tax rate & VietQR bank transfer configuration (`AdminStoreTaxVietQrSection`)
  */
 export function AdminStoreSettingsTab({
-  token,
   store,
   onUpdated,
   onSuccess,
@@ -113,7 +111,7 @@ export function AdminStoreSettingsTab({
     // Step 3: Submit the validated payload to the backend and sync AdminPage state on success.
     setSubmitting(true);
     try {
-      const response = await updateAdminStoreSettings(token, validated.payload);
+      const response = await updateAdminStoreSettings(validated.payload);
       onUpdated(response.store);
       onSuccess("Đã lưu cấu hình quán thành công.");
     } catch (error) {

@@ -15,7 +15,6 @@ import { AdminMenuItemModal, type ItemModalTarget } from "./AdminMenuItemModal.j
 import { AdminMenuItemRow } from "./AdminMenuItemRow.js";
 
 interface AdminMenuTabProps {
-  token: string;
   menuData: AdminMenuResponse;
   onRefresh: () => Promise<void>;
   onSuccess: (message: string) => void;
@@ -24,7 +23,6 @@ interface AdminMenuTabProps {
 }
 
 export function AdminMenuTab({
-  token,
   menuData,
   onRefresh,
   onSuccess,
@@ -81,7 +79,7 @@ export function AdminMenuTab({
   async function handleQuickToggleCategory(category: AdminCategoryInfo) {
     setInlineError(null);
     try {
-      await updateAdminCategory(token, category.id, { isActive: !category.isActive });
+      await updateAdminCategory(category.id, { isActive: !category.isActive });
       await onRefresh();
       onSuccess(
         category.isActive
@@ -96,7 +94,7 @@ export function AdminMenuTab({
   async function handleQuickToggleItemActive(item: AdminMenuItemInfo) {
     setInlineError(null);
     try {
-      await updateAdminMenuItem(token, item.id, { isActive: !item.isActive });
+      await updateAdminMenuItem(item.id, { isActive: !item.isActive });
       await onRefresh();
       onSuccess(item.isActive ? `Đã ẩn món "${item.name}".` : `Đã khôi phục món "${item.name}".`);
     } catch (error) {
@@ -252,7 +250,6 @@ export function AdminMenuTab({
 
       <AdminCategoryModal
         target={categoryModal}
-        token={token}
         categories={menuData.categories}
         onClose={() => setCategoryModal(null)}
         onRefresh={onRefresh}
@@ -263,7 +260,6 @@ export function AdminMenuTab({
 
       <AdminMenuItemModal
         target={itemModal}
-        token={token}
         categories={menuData.categories}
         items={menuData.items}
         onClose={() => setItemModal(null)}
@@ -275,7 +271,6 @@ export function AdminMenuTab({
 
       <AdminItemModifiersModal
         itemId={attachItemId}
-        token={token}
         items={menuData.items}
         modifierGroups={menuData.modifierGroups}
         onClose={() => setAttachItemId(null)}

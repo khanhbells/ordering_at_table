@@ -12,7 +12,6 @@ export type CategoryModalTarget = { mode: "create" } | { mode: "edit"; categoryI
 
 interface AdminCategoryModalProps {
   target: CategoryModalTarget;
-  token: string;
   categories: AdminCategoryInfo[];
   onClose: () => void;
   onRefresh: () => Promise<void>;
@@ -23,7 +22,6 @@ interface AdminCategoryModalProps {
 
 export function AdminCategoryModal({
   target,
-  token,
   categories,
   onClose,
   onRefresh,
@@ -84,7 +82,7 @@ export function AdminCategoryModal({
     setCatSubmitting(true);
     try {
       if (target?.mode === "edit") {
-        await updateAdminCategory(token, target.categoryId, {
+        await updateAdminCategory(target.categoryId, {
           name: trimmedName,
           sortOrder: sortParsed.value,
           isActive: catIsActive,
@@ -93,7 +91,7 @@ export function AdminCategoryModal({
         onClose();
         onSuccess(`Đã cập nhật danh mục "${trimmedName}".`);
       } else {
-        await createAdminCategory(token, {
+        await createAdminCategory({
           name: trimmedName,
           sortOrder: sortParsed.value,
           isActive: catIsActive,

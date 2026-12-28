@@ -17,6 +17,7 @@
 
 import { DEFAULT_GEOFENCE_RADIUS_M } from "@ordering-at-table/shared";
 import Fastify, { type FastifyInstance } from "fastify";
+import { resolveAllowedCorsOrigins } from "./lib/corsPolicy.js";
 import { type LoginRateLimiter, PublicGuestRateLimiter } from "./lib/rateLimiter.js";
 import {
   LOGGER_REDACT_PATHS,
@@ -28,6 +29,7 @@ import {
   DEFAULT_BODY_LIMIT_BYTES,
   TEST_JWT_SECRET_FALLBACK,
   type TrustProxyConfig,
+  parseCookieSecure,
 } from "./lib/serverEnv.js";
 import type { AdminRepository } from "./modules/admin/admin.repository.js";
 import { registerAdminRoutes } from "./modules/admin/admin.routes.js";
@@ -46,6 +48,7 @@ export interface BuildAppOptions {
   adminQrTokenGenerator?: () => string;
   jwtSecret?: string;
   corsOrigin?: string;
+  cookieSecure?: boolean;
   trustProxy?: TrustProxyConfig;
   bodyLimit?: number;
   publicRateLimiter?: PublicGuestRateLimiter | null;
@@ -59,7 +62,15 @@ export interface BuildAppOptions {
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const nodeEnv = process.env.NODE_ENV ?? "development";
 
-  // Step 1: Initialize Fastify with redacted logger, peer-validated trustProxy, and bounded bodyLimit.
+  // Step 1: Resolve shared CORS allowlist and `COOKIE_SECURE` policy once (fail-fast in prod).
+  const corsPolicy = resolveAllowedCorsOrigins(
+    options.corsOrigin ?? process.env.CORS_ORIGIN,
+    nodeEnv,
+  );
+  const cookieSecure =
+    options.cookieSecure ?? parseCookieSecure(process.env.COOKIE_SECURE, nodeEnv);
+
+  // Step 2: Initialize Fastify with redacted logger, peer-validated trustProxy, and bounded bodyLimit.
   const app = Fastify({
     logger:
       nodeEnv === "test"
@@ -74,12 +85,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     bodyLimit: options.bodyLimit ?? DEFAULT_BODY_LIMIT_BYTES,
   });
 
-  // Step 2: Install CORS allowlist, HTTP security headers (+ no-store), and safe error masking.
-  registerCorsHook(app, options.corsOrigin ?? process.env.CORS_ORIGIN, nodeEnv);
+  // Step 3: Install CORS allowlist, HTTP security headers (+ no-store), and safe error masking.
+  registerCorsHook(app, corsPolicy);
   registerSecurityHeadersHook(app);
   registerGlobalErrorHandler(app);
 
-  // Step 3: Register health probe and injected domain modules.
+  // Step 4: Register health probe and injected domain modules.
   app.get("/health", async () => {
     return {
       status: "ok",
@@ -113,7 +124,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       jwtSecret: resolvedSecret,
       rateLimiter: options.loginRateLimiter,
     });
-    registerStaffRoutes(app, staffService);
+    registerStaffRoutes(app, staffService, {
+      cookieSecure,
+      allowedOrigins: corsPolicy.allowedOrigins,
+    });
   }
 
   if (options.adminRepository) {
@@ -123,7 +137,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const adminService = createAdminService(options.adminRepository, {
       generateQrToken: options.adminQrTokenGenerator,
     });
-    registerAdminRoutes(app, adminService, staffService);
+    registerAdminRoutes(app, adminService, staffService, {
+      allowedOrigins: corsPolicy.allowedOrigins,
+    });
   }
 
   return app;

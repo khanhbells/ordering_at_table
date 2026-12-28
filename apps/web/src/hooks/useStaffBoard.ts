@@ -1,3 +1,26 @@
+/**
+ * Staff Kitchen & Table Board State Hook (`HttpOnly` Cookie Session).
+ *
+ * Responsibility:
+ * - Bootstraps the authenticated staff session via `fetchStaffMe()` (`credentials: "include"`)
+ *   and cleans up any legacy `localStorage["oat_staff_token"]` key on mount.
+ * - Manages live board polling (`5s` interval, enabled only once `currentUser` is authenticated),
+ *   order/item status mutations, service request resolution, and menu availability toggles.
+ * - Deduplicates concurrent `401` redirects via `redirectedRef` so simultaneous poll/mutation
+ *   failures invoke `onRequireLogin()` at most once.
+ *
+ * Flow:
+ * - Mount -> `clearLegacyStoredStaffToken()` -> `fetchStaffMe()` -> `setCurrentUser` -> `loadBoard()`
+ *   -> `useVisibilityPolling` (every 5s while authenticated) -> user mutations -> reload board.
+ *
+ * Key Invariants / Edge Cases:
+ * - Never reads or stores JWTs in JS memory or `localStorage`; all API requests rely on the
+ *   browser's `HttpOnly` `oat_staff_session` cookie.
+ * - `boardSeqRef` drops out-of-order board poll responses so slower older polls never overwrite
+ *   fresher mutation results.
+ * - `redirectedRef` guards `handleUnauthorized` against duplicate navigation calls on concurrent `401`s.
+ */
+
 import {
   type OrderItemStatus,
   STAFF_POLL_INTERVAL_MS,
@@ -11,11 +34,10 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   StaffApiClientError,
-  clearStoredStaffToken,
+  clearLegacyStoredStaffToken,
   fetchStaffBoard,
   fetchStaffMe,
   fetchStaffMenuAvailability,
-  getStoredStaffToken,
   resolveStaffServiceRequest,
   toggleStaffMenuItemAvailability,
   toggleStaffModifierOptionAvailability,
@@ -37,13 +59,16 @@ interface UseStaffBoardOptions {
   onRequireLogin: () => void;
 }
 
+/**
+ * Coordinates staff session bootstrap, live board polling, sound alerts, and board mutations
+ * without storing or passing raw JWT tokens in frontend state.
+ */
 export function useStaffBoard({
   initialUser,
   initialNotice,
   onConsumeInitialNotice,
   onRequireLogin,
 }: UseStaffBoardOptions) {
-  const [token] = useState<string | null>(() => getStoredStaffToken());
   const [currentUser, setCurrentUser] = useState<StaffUserInfo | null>(initialUser);
   const [includeHistory, setIncludeHistory] = useState(false);
   const [boardData, setBoardData] = useState<StaffBoardResponse | null>(null);
@@ -57,12 +82,14 @@ export function useStaffBoard({
   const [boardNotice, setBoardNotice] = useState<string | null>(initialNotice);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
+  // Refs for stable alert diffing, latest toggles, sequence-numbered board responses, and 401 dedup.
   const alertSnapshotRef = useRef<StaffAlertSnapshot | null>(null);
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
   const includeHistoryRef = useRef(includeHistory);
   includeHistoryRef.current = includeHistory;
   const boardSeqRef = useRef(0);
+  const redirectedRef = useRef(false);
 
   useEffect(() => {
     if (initialNotice) {
@@ -72,7 +99,12 @@ export function useStaffBoard({
   }, [initialNotice, onConsumeInitialNotice]);
 
   const handleUnauthorized = useCallback(() => {
-    clearStoredStaffToken();
+    // Guard with redirectedRef so simultaneous 401s from polling + mutations redirect only once.
+    if (redirectedRef.current) {
+      return;
+    }
+    redirectedRef.current = true;
+    clearLegacyStoredStaffToken();
     onRequireLogin();
   }, [onRequireLogin]);
 
@@ -94,17 +126,16 @@ export function useStaffBoard({
 
   const loadBoard = useCallback(
     async (options: { showSpinner?: boolean; history?: boolean } = {}) => {
-      if (!token) {
-        handleUnauthorized();
-        return;
-      }
+      // Step 1: Stamp sequence number so stale in-flight polls cannot overwrite newer board state.
       const requestSeq = ++boardSeqRef.current;
       if (options.showSpinner) {
         setRefreshing(true);
       }
       const nextHistory = options.history ?? includeHistoryRef.current;
+
+      // Step 2: Fetch board snapshot via HttpOnly cookie and play audio alert on new items/requests.
       try {
-        const data = await fetchStaffBoard(token, nextHistory);
+        const data = await fetchStaffBoard(nextHistory);
         if (requestSeq !== boardSeqRef.current) {
           return;
         }
@@ -131,16 +162,12 @@ export function useStaffBoard({
         }
       }
     },
-    [handleStaffError, handleUnauthorized, token],
+    [handleStaffError],
   );
 
   const loadMenuAvailability = useCallback(async () => {
-    if (!token) {
-      handleUnauthorized();
-      return;
-    }
     try {
-      const data = await fetchStaffMenuAvailability(token);
+      const data = await fetchStaffMenuAvailability();
       setMenuAvailability(data);
       setBoardError(null);
     } catch (error) {
@@ -154,17 +181,18 @@ export function useStaffBoard({
         setBoardError("Không thể tải danh sách món hết hàng.");
       }
     }
-  }, [handleUnauthorized, token]);
+  }, [handleUnauthorized]);
 
   useEffect(() => {
-    if (!token) {
-      handleUnauthorized();
-      return;
-    }
     let cancelled = false;
+
     const bootstrap = async () => {
+      // Step 1: Remove any legacy localStorage token left from pre-SPEC-009 versions.
+      clearLegacyStoredStaffToken();
+
+      // Step 2: Verify live cookie session via /api/staff/auth/me before loading the board.
       try {
-        const me = await fetchStaffMe(token);
+        const me = await fetchStaffMe();
         if (!cancelled) {
           setCurrentUser(me.user);
           await loadBoard({ history: includeHistoryRef.current });
@@ -181,27 +209,25 @@ export function useStaffBoard({
         setLoading(false);
       }
     };
+
     void bootstrap();
     return () => {
       cancelled = true;
     };
-  }, [handleUnauthorized, loadBoard, token]);
+  }, [handleUnauthorized, loadBoard]);
 
+  // Poll every 5 seconds only while an authenticated staff user is active.
   useVisibilityPolling(() => loadBoard(), {
     intervalMs: STAFF_POLL_INTERVAL_MS,
-    enabled: Boolean(token),
+    enabled: Boolean(currentUser),
   });
 
   const runBoardMutation = useCallback(
-    async (key: string, action: (activeToken: string) => Promise<void>, fallbackError: string) => {
-      if (!token) {
-        handleUnauthorized();
-        return;
-      }
+    async (key: string, action: () => Promise<void>, fallbackError: string) => {
       setBusyKey(key);
       setBoardError(null);
       try {
-        await action(token);
+        await action();
         await loadBoard();
       } catch (error) {
         if (error instanceof StaffApiClientError) {
@@ -218,15 +244,15 @@ export function useStaffBoard({
         setBusyKey(null);
       }
     },
-    [handleUnauthorized, loadBoard, token],
+    [handleUnauthorized, loadBoard],
   );
 
   const updateOrderStatusAction = useCallback(
     async (order: StaffOrderInfo, action: Exclude<StaffOrderAction, "REJECT" | "CANCEL">) => {
       await runBoardMutation(
         `order:${order.id}:${action}`,
-        async (activeToken) => {
-          await updateStaffOrderStatus(activeToken, order.id, {
+        async () => {
+          await updateStaffOrderStatus(order.id, {
             action,
             expectedStatus: order.status,
           });
@@ -241,8 +267,8 @@ export function useStaffBoard({
     async (item: StaffOrderItemInfo, targetStatus: Exclude<OrderItemStatus, "CANCELLED">) => {
       await runBoardMutation(
         `item:${item.id}:${targetStatus}`,
-        async (activeToken) => {
-          await updateStaffOrderItemStatus(activeToken, item.id, {
+        async () => {
+          await updateStaffOrderItemStatus(item.id, {
             status: targetStatus,
             expectedStatus: item.status,
           });
@@ -257,8 +283,8 @@ export function useStaffBoard({
     async (requestId: string) => {
       await runBoardMutation(
         `req:${requestId}`,
-        async (activeToken) => {
-          await resolveStaffServiceRequest(activeToken, requestId);
+        async () => {
+          await resolveStaffServiceRequest(requestId);
         },
         "Không thể xử lý yêu cầu bàn.",
       );
@@ -268,14 +294,10 @@ export function useStaffBoard({
 
   const toggleMenuItemAction = useCallback(
     async (itemId: string, nextAvailable: boolean) => {
-      if (!token) {
-        handleUnauthorized();
-        return;
-      }
       setBusyKey(`menuItem:${itemId}`);
       setBoardError(null);
       try {
-        const updated = await toggleStaffMenuItemAvailability(token, itemId, nextAvailable);
+        const updated = await toggleStaffMenuItemAvailability(itemId, nextAvailable);
         setMenuAvailability((prev) =>
           prev
             ? {
@@ -305,19 +327,15 @@ export function useStaffBoard({
         setBusyKey(null);
       }
     },
-    [handleUnauthorized, token],
+    [handleUnauthorized],
   );
 
   const toggleModifierOptionAction = useCallback(
     async (optionId: string, nextAvailable: boolean) => {
-      if (!token) {
-        handleUnauthorized();
-        return;
-      }
       setBusyKey(`modOpt:${optionId}`);
       setBoardError(null);
       try {
-        const updated = await toggleStaffModifierOptionAvailability(token, optionId, nextAvailable);
+        const updated = await toggleStaffModifierOptionAvailability(optionId, nextAvailable);
         setMenuAvailability((prev) =>
           prev
             ? {
@@ -347,7 +365,7 @@ export function useStaffBoard({
         setBusyKey(null);
       }
     },
-    [handleUnauthorized, token],
+    [handleUnauthorized],
   );
 
   const toggleHistory = useCallback(() => {
@@ -368,7 +386,6 @@ export function useStaffBoard({
   }, []);
 
   return {
-    token,
     currentUser,
     includeHistory,
     boardData,

@@ -63,11 +63,15 @@ export const users = pgTable(
     passwordHash: text("password_hash").notNull(),
     fullName: varchar("full_name", { length: 150 }).notNull(),
     role: varchar("role", { length: 20 }).notNull(),
+    tokenVersion: integer("token_version").notNull().default(1),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [check("ck_users_role", sql`${table.role} IN ('ADMIN', 'STAFF')`)],
+  (table) => [
+    check("ck_users_role", sql`${table.role} IN ('ADMIN', 'STAFF')`),
+    check("ck_users_token_version", sql`${table.tokenVersion} >= 1`),
+  ],
 );
 
 // 3. Khu vực bàn

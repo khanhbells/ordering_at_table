@@ -15,6 +15,7 @@ import {
 import {
   DEFAULT_BODY_LIMIT_BYTES,
   loadLocalEnvFile,
+  parseCookieSecure,
   parseServerEnv,
   parseTrustProxy,
 } from "./serverEnv.js";
@@ -55,13 +56,14 @@ describe("cryptoAuth (AC-5)", () => {
     expect(safeEqualStrings("482910", null)).toBe(false);
   });
 
-  it("signs and verifies HS256 JWTs and rejects tampered or expired tokens", () => {
+  it("signs and verifies HS256 JWTs with ver claim and rejects missing/invalid ver, tampered, or expired tokens (AC-1)", () => {
     const now = 1_700_000_000;
     const { token, expiresAt } = signStaffJwt(
       {
         sub: "user-1",
         storeId: "store-1",
         role: "STAFF",
+        ver: 2,
       },
       SECRET,
       43_200,
@@ -75,6 +77,7 @@ describe("cryptoAuth (AC-5)", () => {
       sub: "user-1",
       storeId: "store-1",
       role: "STAFF",
+      ver: 2,
       iat: now,
       exp: now + 43_200,
     });
@@ -83,12 +86,13 @@ describe("cryptoAuth (AC-5)", () => {
     expect(verifyStaffJwt(token, SECRET, now + 43_200)).toBeNull();
 
     // Tampered payload
-    const [header, payload, sig] = token.split(".");
+    const [header, _payload, sig] = token.split(".");
     const tamperedPayload = Buffer.from(
       JSON.stringify({
         sub: "user-1",
         storeId: "store-2",
         role: "ADMIN",
+        ver: 2,
         iat: now,
         exp: now + 999,
       }),
@@ -97,6 +101,35 @@ describe("cryptoAuth (AC-5)", () => {
 
     // Wrong secret
     expect(verifyStaffJwt(token, "another-secret-key-minimum-32-chars", now + 10)).toBeNull();
+
+    // Manually craft properly signed JWTs with missing, zero, negative, or fractional `ver` -> rejected.
+    const signCustomPayload = (payloadObj: Record<string, unknown>) => {
+      const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+      const p = Buffer.from(JSON.stringify(payloadObj)).toString("base64url");
+      const s = crypto.createHmac("sha256", SECRET).update(`${h}.${p}`).digest("base64url");
+      return `${h}.${p}.${s}`;
+    };
+
+    const basePayload = {
+      sub: "user-1",
+      storeId: "store-1",
+      role: "STAFF",
+      iat: now,
+      exp: now + 43_200,
+    };
+    expect(verifyStaffJwt(signCustomPayload(basePayload), SECRET, now + 10)).toBeNull();
+    expect(
+      verifyStaffJwt(signCustomPayload({ ...basePayload, ver: 0 }), SECRET, now + 10),
+    ).toBeNull();
+    expect(
+      verifyStaffJwt(signCustomPayload({ ...basePayload, ver: -1 }), SECRET, now + 10),
+    ).toBeNull();
+    expect(
+      verifyStaffJwt(signCustomPayload({ ...basePayload, ver: 1.5 }), SECRET, now + 10),
+    ).toBeNull();
+    expect(
+      verifyStaffJwt(signCustomPayload({ ...basePayload, ver: "1" }), SECRET, now + 10),
+    ).toBeNull();
   });
 });
 
@@ -206,6 +239,28 @@ describe("parseServerEnv & createDatabaseClient (AC-6)", () => {
     expect(ok.CORS_ORIGIN).toBe(PROD_CORS);
     expect(ok.TRUST_PROXY).toBe("loopback");
     expect(ok.BODY_LIMIT_BYTES).toBe(65_536);
+    expect(ok.COOKIE_SECURE).toBe(true);
+  });
+
+  it("parses COOKIE_SECURE defaults per NODE_ENV and forbids false in production (AC-2)", () => {
+    expect(parseCookieSecure(undefined, "production")).toBe(true);
+    expect(parseCookieSecure(undefined, "development")).toBe(false);
+    expect(parseCookieSecure(undefined, "test")).toBe(false);
+    expect(parseCookieSecure("true", "development")).toBe(true);
+    expect(parseCookieSecure("false", "development")).toBe(false);
+    expect(parseCookieSecure("TRUE", "production")).toBe(true);
+
+    expect(() => parseCookieSecure("false", "production")).toThrow(/COOKIE_SECURE/);
+    expect(() => parseCookieSecure("yes", "development")).toThrow(/COOKIE_SECURE/);
+    expect(() =>
+      parseServerEnv({
+        NODE_ENV: "production",
+        JWT_SECRET: SECRET,
+        DATABASE_URL: PROD_DB_URL,
+        CORS_ORIGIN: PROD_CORS,
+        COOKIE_SECURE: "false",
+      }),
+    ).toThrow(/COOKIE_SECURE/);
   });
 
   it("provides safe defaults in test environment", () => {
@@ -213,6 +268,7 @@ describe("parseServerEnv & createDatabaseClient (AC-6)", () => {
     expect(env.JWT_SECRET.length).toBeGreaterThanOrEqual(32);
     expect(env.TRUST_PROXY).toBe(false);
     expect(env.BODY_LIMIT_BYTES).toBe(DEFAULT_BODY_LIMIT_BYTES);
+    expect(env.COOKIE_SECURE).toBe(false);
   });
 
   it("rejects missing DATABASE_URL inside createDatabaseClient when NODE_ENV=production", () => {

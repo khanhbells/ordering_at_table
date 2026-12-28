@@ -28,7 +28,6 @@ export interface CheckoutModalRequest {
 
 interface StaffCheckoutBillModalProps {
   request: CheckoutModalRequest | null;
-  token: string | null;
   onClose: () => void;
   onUnauthorized: () => void;
   onSuccess: (notice: string) => Promise<void>;
@@ -215,7 +214,6 @@ function CheckoutFormBody({
 
 export function StaffCheckoutBillModal({
   request,
-  token,
   onClose,
   onUnauthorized,
   onSuccess,
@@ -240,11 +238,6 @@ export function StaffCheckoutBillModal({
       setBillLoading(false);
       return;
     }
-    if (!token) {
-      onClose();
-      onUnauthorized();
-      return;
-    }
 
     let cancelled = false;
     setBillData(null);
@@ -255,7 +248,7 @@ export function StaffCheckoutBillModal({
     setReferenceCodeInput("");
     setConfirmUnservedCheckout(false);
 
-    fetchStaffSessionBill(token, sessionId)
+    fetchStaffSessionBill(sessionId)
       .then((data) => {
         if (cancelled) {
           return;
@@ -289,7 +282,7 @@ export function StaffCheckoutBillModal({
     return () => {
       cancelled = true;
     };
-  }, [onClose, onUnauthorized, preferredMethod, sessionId, token]);
+  }, [onClose, onUnauthorized, preferredMethod, sessionId]);
 
   const discountParse = useMemo(
     () => parseDiscountInput(discountInput, billData?.subtotalAmount ?? 0),
@@ -314,10 +307,6 @@ export function StaffCheckoutBillModal({
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!token) {
-      onUnauthorized();
-      return;
-    }
     const validationError = validateCheckoutSubmission({
       billData,
       sessionId,
@@ -332,7 +321,7 @@ export function StaffCheckoutBillModal({
     setSubmitting(true);
     setBillError(null);
     try {
-      const result = await checkoutStaffSession(token, sessionId, {
+      const result = await checkoutStaffSession(sessionId, {
         method: checkoutMethod,
         discountAmount: discountParse.amount,
         referenceCode: referenceCodeInput.trim() || null,

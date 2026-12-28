@@ -1,10 +1,12 @@
 import type { StaffUserInfo } from "@ordering-at-table/shared";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { describe, expect, it, vi } from "vitest";
+import { STAFF_SESSION_COOKIE_NAME } from "./authCookie.js";
 import {
   AuthAppError,
   type StaffTokenAuthenticator,
   createStaffAuthGuard,
+  getAuthenticatedStaffTokenVersion,
   getAuthenticatedStaffUser,
   requireRoles,
 } from "./authGuard.js";
@@ -26,36 +28,120 @@ const SAMPLE_ADMIN: StaffUserInfo = {
   role: "ADMIN",
 };
 
-function makeRequest(options: { authorization?: string; staffUser?: StaffUserInfo } = {}) {
+const ALLOWED_ORIGINS = new Set(["http://localhost:5173"]);
+
+function makeRequest(
+  options: {
+    method?: string;
+    protocol?: string;
+    host?: string;
+    origin?: string;
+    referer?: string;
+    cookie?: string;
+    authorization?: string;
+    staffUser?: StaffUserInfo;
+    staffTokenVersion?: number;
+  } = {},
+) {
+  const headers: Record<string, string | undefined> = {};
+  if (options.host) headers.host = options.host;
+  if (options.origin) headers.origin = options.origin;
+  if (options.referer) headers.referer = options.referer;
+  if (options.cookie) headers.cookie = options.cookie;
+  if (options.authorization) headers.authorization = options.authorization;
   return {
-    headers: options.authorization ? { authorization: options.authorization } : {},
+    method: options.method ?? "GET",
+    protocol: options.protocol ?? "http",
+    headers,
     staffUser: options.staffUser,
+    staffTokenVersion: options.staffTokenVersion,
   } as unknown as FastifyRequest;
 }
 
 const dummyReply = {} as FastifyReply;
 
-describe("authGuard", () => {
-  it("authenticates bearer token and attaches staffUser to request", async () => {
+describe("authGuard (AC-3, AC-4)", () => {
+  it("authenticates cookie first, attaches staffUser/staffAuthSource/staffTokenVersion, and falls back to Bearer", async () => {
     const authenticator: StaffTokenAuthenticator = {
-      authenticateBearerToken: vi.fn().mockResolvedValue(SAMPLE_STAFF),
+      authenticateToken: vi.fn().mockResolvedValue({ user: SAMPLE_STAFF, tokenVersion: 2 }),
     };
-    const guard = createStaffAuthGuard(authenticator);
-    const request = makeRequest({ authorization: "Bearer token-123" });
+    const guard = createStaffAuthGuard(authenticator, { allowedOrigins: ALLOWED_ORIGINS });
 
-    await guard(request, dummyReply);
+    const cookieReq = makeRequest({
+      method: "GET",
+      cookie: `${STAFF_SESSION_COOKIE_NAME}=cookie-jwt`,
+      authorization: "Bearer bearer-jwt",
+    });
+    await guard(cookieReq, dummyReply);
 
-    expect(authenticator.authenticateBearerToken).toHaveBeenCalledWith("Bearer token-123");
-    expect(request.staffUser).toEqual(SAMPLE_STAFF);
+    expect(authenticator.authenticateToken).toHaveBeenCalledWith("cookie-jwt");
+    expect(cookieReq.staffUser).toEqual(SAMPLE_STAFF);
+    expect(cookieReq.staffAuthSource).toBe("cookie");
+    expect(cookieReq.staffTokenVersion).toBe(2);
+
+    const bearerReq = makeRequest({
+      method: "POST",
+      authorization: "Bearer bearer-jwt",
+    });
+    await guard(bearerReq, dummyReply);
+
+    expect(authenticator.authenticateToken).toHaveBeenLastCalledWith("bearer-jwt");
+    expect(bearerReq.staffAuthSource).toBe("bearer");
+    expect(bearerReq.staffTokenVersion).toBe(2);
+  });
+
+  it("fails closed on duplicate session cookies without falling back to Bearer", async () => {
+    const authenticator: StaffTokenAuthenticator = {
+      authenticateToken: vi.fn().mockResolvedValue({ user: SAMPLE_STAFF, tokenVersion: 1 }),
+    };
+    const guard = createStaffAuthGuard(authenticator, { allowedOrigins: ALLOWED_ORIGINS });
+
+    const duplicateReq = makeRequest({
+      cookie: `${STAFF_SESSION_COOKIE_NAME}=a; ${STAFF_SESSION_COOKIE_NAME}=b`,
+      authorization: "Bearer valid-bearer",
+    });
+
+    await expect(guard(duplicateReq, dummyReply)).rejects.toMatchObject({
+      statusCode: 401,
+      code: "AUTH_REQUIRED",
+    });
+    expect(authenticator.authenticateToken).not.toHaveBeenCalled();
+  });
+
+  it("enforces CSRF origin check before calling authenticator on cookie mutations", async () => {
+    const authenticator: StaffTokenAuthenticator = {
+      authenticateToken: vi.fn().mockResolvedValue({ user: SAMPLE_STAFF, tokenVersion: 1 }),
+    };
+    const guard = createStaffAuthGuard(authenticator, { allowedOrigins: ALLOWED_ORIGINS });
+
+    const blockedReq = makeRequest({
+      method: "PATCH",
+      cookie: `${STAFF_SESSION_COOKIE_NAME}=cookie-jwt`,
+      origin: "https://evil.example",
+    });
+    await expect(guard(blockedReq, dummyReply)).rejects.toMatchObject({
+      statusCode: 403,
+      code: "FORBIDDEN",
+      details: { reason: "CSRF_ORIGIN_MISMATCH" },
+    });
+    expect(authenticator.authenticateToken).not.toHaveBeenCalled();
+
+    const allowedReq = makeRequest({
+      method: "PATCH",
+      cookie: `${STAFF_SESSION_COOKIE_NAME}=cookie-jwt`,
+      origin: "http://localhost:5173",
+    });
+    await guard(allowedReq, dummyReply);
+    expect(authenticator.authenticateToken).toHaveBeenCalledWith("cookie-jwt");
   });
 
   it("propagates errors thrown by authenticator", async () => {
     const authErr = new AuthAppError(401, "AUTH_REQUIRED", "Token hết hạn.");
     const authenticator: StaffTokenAuthenticator = {
-      authenticateBearerToken: vi.fn().mockRejectedValue(authErr),
+      authenticateToken: vi.fn().mockRejectedValue(authErr),
     };
-    const guard = createStaffAuthGuard(authenticator);
-    const request = makeRequest();
+    const guard = createStaffAuthGuard(authenticator, { allowedOrigins: ALLOWED_ORIGINS });
+    const request = makeRequest({ authorization: "Bearer expired-token" });
 
     await expect(guard(request, dummyReply)).rejects.toBe(authErr);
     expect(request.staffUser).toBeUndefined();
@@ -79,9 +165,10 @@ describe("authGuard", () => {
     await expect(requireAdmin(adminReq, dummyReply)).resolves.toBeUndefined();
   });
 
-  it("returns authenticated staff user or throws AuthAppError (subclass of HttpAppError)", () => {
-    const authedReq = makeRequest({ staffUser: SAMPLE_STAFF });
+  it("returns authenticated staff user & tokenVersion or throws AuthAppError", () => {
+    const authedReq = makeRequest({ staffUser: SAMPLE_STAFF, staffTokenVersion: 3 });
     expect(getAuthenticatedStaffUser(authedReq)).toEqual(SAMPLE_STAFF);
+    expect(getAuthenticatedStaffTokenVersion(authedReq)).toBe(3);
 
     const unauthedReq = makeRequest();
     try {
@@ -93,5 +180,7 @@ describe("authGuard", () => {
       expect((error as AuthAppError).statusCode).toBe(401);
       expect((error as AuthAppError).code).toBe("AUTH_REQUIRED");
     }
+
+    expect(() => getAuthenticatedStaffTokenVersion(unauthedReq)).toThrow(AuthAppError);
   });
 });

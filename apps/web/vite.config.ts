@@ -13,7 +13,9 @@ export default defineConfig({
     proxy: {
       "/api": {
         target: apiTarget,
-        changeOrigin: true,
+        // Preserve the browser's original Host header so Fastify's same-origin CSRF check
+        // (`resolveRequestSameOrigin`) matches Chrome's Origin on localhost, 127.0.0.1, and LAN IPs.
+        changeOrigin: false,
       },
     },
   },
@@ -23,7 +25,7 @@ export default defineConfig({
     proxy: {
       "/api": {
         target: apiTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
     },
   },

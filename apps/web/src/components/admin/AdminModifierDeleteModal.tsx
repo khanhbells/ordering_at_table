@@ -19,7 +19,6 @@ export type ModifierDeleteTarget =
 
 interface AdminModifierDeleteModalProps {
   target: ModifierDeleteTarget;
-  token: string;
   modifierGroups: AdminModifierGroupInfo[];
   onClose: () => void;
   onRefresh: () => Promise<void>;
@@ -30,7 +29,6 @@ interface AdminModifierDeleteModalProps {
 
 export function AdminModifierDeleteModal({
   target,
-  token,
   modifierGroups,
   onClose,
   onRefresh,
@@ -66,12 +64,12 @@ export function AdminModifierDeleteModal({
     setDeleteSubmitting(true);
     try {
       if (target.kind === "group") {
-        await deleteAdminModifierGroup(token, target.groupId);
+        await deleteAdminModifierGroup(target.groupId);
         await onRefresh();
         onClose();
         onSuccess("Đã xóa nhóm tùy chọn (hóa đơn cũ không bị ảnh hưởng).");
       } else {
-        await deleteAdminModifierOption(token, target.optionId);
+        await deleteAdminModifierOption(target.optionId);
         await onRefresh();
         onClose();
         onSuccess("Đã xóa tùy chọn (hóa đơn cũ không bị ảnh hưởng).");

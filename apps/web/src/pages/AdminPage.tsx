@@ -4,7 +4,8 @@ import type {
   AdminTablesResponse,
   StaffUserInfo,
 } from "@ordering-at-table/shared";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { StaffChangePasswordModal } from "../components/StaffChangePasswordModal.js";
 import { AdminMenuTab } from "../components/admin/AdminMenuTab.js";
 import { AdminModifiersTab } from "../components/admin/AdminModifiersTab.js";
 import { AdminQrPrintTab } from "../components/admin/AdminQrPrintTab.js";
@@ -18,9 +19,9 @@ import {
 } from "../lib/adminApi.js";
 import {
   StaffApiClientError,
-  clearStoredStaffToken,
+  clearLegacyStoredStaffToken,
   fetchStaffMe,
-  getStoredStaffToken,
+  staffLogout,
 } from "../lib/staffApi.js";
 
 type AdminTabKey = "menu" | "modifiers" | "tables" | "qr" | "settings";
@@ -40,12 +41,12 @@ const ADMIN_TABS: Array<{ key: AdminTabKey; label: string }> = [
 ];
 
 export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: AdminPageProps) {
-  const [token] = useState<string | null>(() => getStoredStaffToken());
   const [currentUser, setCurrentUser] = useState<StaffUserInfo | null>(initialUser ?? null);
   const [authChecked, setAuthChecked] = useState(false);
 
   const [activeTab, setActiveTab] = useState<AdminTabKey>("menu");
   const [focusedQrTableId, setFocusedQrTableId] = useState<string | null>(null);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
 
   const [menuData, setMenuData] = useState<AdminMenuResponse | null>(null);
   const [tablesData, setTablesData] = useState<AdminTablesResponse | null>(null);
@@ -55,18 +56,33 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
   const [refreshing, setRefreshing] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
   const [pageNotice, setPageNotice] = useState<string | null>(null);
+  const redirectedRef = useRef(false);
 
   const handleAuthExpired = useCallback(() => {
-    clearStoredStaffToken();
+    if (redirectedRef.current) {
+      return;
+    }
+    redirectedRef.current = true;
+    clearLegacyStoredStaffToken();
     onRequireLogin();
   }, [onRequireLogin]);
+
+  const handleLogoutCurrentDevice = useCallback(async () => {
+    try {
+      await staffLogout({ allDevices: false });
+    } catch {
+      // Navigate back to login even if the logout request fails due to transient network error (AC-10).
+    } finally {
+      handleAuthExpired();
+    }
+  }, [handleAuthExpired]);
 
   const handleForbidden = useCallback(() => {
     onNavigateStaff("Chỉ tài khoản Chủ quán (ADMIN) mới có quyền truy cập trang Quản trị.");
   }, [onNavigateStaff]);
 
   const loadAllAdminData = useCallback(
-    async (authToken: string, showRefreshState = false) => {
+    async (showRefreshState = false) => {
       if (showRefreshState) {
         setRefreshing(true);
       } else {
@@ -75,9 +91,9 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
       setPageError(null);
       try {
         const [menuRes, tablesRes, storeRes] = await Promise.all([
-          fetchAdminMenu(authToken),
-          fetchAdminTables(authToken),
-          fetchAdminStoreSettings(authToken),
+          fetchAdminMenu(),
+          fetchAdminTables(),
+          fetchAdminStoreSettings(),
         ]);
         setMenuData(menuRes);
         setTablesData(tablesRes);
@@ -108,26 +124,25 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
     setFocusedQrTableId(null);
   }, []);
 
+  const closeAccountModal = useCallback(() => {
+    setAccountModalOpen(false);
+  }, []);
+
   const refreshMenu = useCallback(async () => {
-    if (!token) return;
-    const res = await fetchAdminMenu(token);
+    const res = await fetchAdminMenu();
     setMenuData(res);
-  }, [token]);
+  }, []);
 
   const refreshTables = useCallback(async () => {
-    if (!token) return;
-    const res = await fetchAdminTables(token);
+    const res = await fetchAdminTables();
     setTablesData(res);
-  }, [token]);
+  }, []);
 
   useEffect(() => {
-    if (!token) {
-      handleAuthExpired();
-      return;
-    }
-
     let cancelled = false;
-    void fetchStaffMe(token)
+    clearLegacyStoredStaffToken();
+
+    void fetchStaffMe()
       .then((res) => {
         if (cancelled) return;
         setCurrentUser(res.user);
@@ -136,7 +151,7 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
           return;
         }
         setAuthChecked(true);
-        void loadAllAdminData(token);
+        void loadAllAdminData();
       })
       .catch((error) => {
         if (cancelled) return;
@@ -152,9 +167,9 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
     return () => {
       cancelled = true;
     };
-  }, [token, handleAuthExpired, handleForbidden, loadAllAdminData]);
+  }, [handleAuthExpired, handleForbidden, loadAllAdminData]);
 
-  if (!token || !authChecked) {
+  if (!authChecked) {
     return (
       <main className="mx-auto flex min-h-screen max-w-2xl items-center justify-center px-6">
         <p className="text-sm text-stone-500">Đang kiểm tra quyền quản trị...</p>
@@ -191,14 +206,21 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
             <button
               type="button"
               disabled={refreshing}
-              onClick={() => void loadAllAdminData(token, true)}
+              onClick={() => void loadAllAdminData(true)}
               className="rounded-xl border border-stone-200 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-60"
             >
               {refreshing ? "Đang làm mới..." : "Làm mới"}
             </button>
             <button
               type="button"
-              onClick={handleAuthExpired}
+              onClick={() => setAccountModalOpen(true)}
+              className="rounded-xl border border-stone-200 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+            >
+              Đổi mật khẩu
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogoutCurrentDevice()}
               className="rounded-xl bg-stone-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-stone-800"
             >
               Đăng xuất
@@ -236,7 +258,7 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
             <span>{pageError}</span>
             <button
               type="button"
-              onClick={() => void loadAllAdminData(token, true)}
+              onClick={() => void loadAllAdminData(true)}
               className="shrink-0 rounded-lg border border-rose-300 bg-white px-3 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
             >
               Thử lại
@@ -265,7 +287,6 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
 
         {!loading && activeTab === "menu" && menuData ? (
           <AdminMenuTab
-            token={token}
             menuData={menuData}
             onRefresh={refreshMenu}
             onSuccess={setPageNotice}
@@ -276,7 +297,6 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
 
         {!loading && activeTab === "modifiers" && menuData ? (
           <AdminModifiersTab
-            token={token}
             menuData={menuData}
             onRefresh={refreshMenu}
             onSuccess={setPageNotice}
@@ -287,7 +307,6 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
 
         {!loading && activeTab === "tables" && tablesData ? (
           <AdminTablesTab
-            token={token}
             tablesData={tablesData}
             onRefresh={refreshTables}
             onSuccess={setPageNotice}
@@ -311,7 +330,6 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
 
         {!loading && activeTab === "settings" && storeSettings ? (
           <AdminStoreSettingsTab
-            token={token}
             store={storeSettings}
             onUpdated={(updated) => {
               setStoreSettings(updated);
@@ -323,6 +341,13 @@ export function AdminPage({ initialUser, onRequireLogin, onNavigateStaff }: Admi
           />
         ) : null}
       </main>
+
+      <StaffChangePasswordModal
+        open={accountModalOpen}
+        onClose={closeAccountModal}
+        onPasswordChanged={setPageNotice}
+        onAuthExpired={handleAuthExpired}
+      />
     </div>
   );
 }

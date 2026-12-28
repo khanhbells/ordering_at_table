@@ -92,7 +92,7 @@ describe("App security pipeline, headers, CORS, bodyLimit & error masking (AC-6.
     expect(notFoundRes.headers["cache-control"]).toBe("no-store");
   });
 
-  it("enforces CORS allowlist without reflecting unknown origins and exposes Retry-After (AC-7)", async () => {
+  it("enforces credentialed CORS allowlist without reflecting unknown origins and exposes Retry-After (AC-5)", async () => {
     const allowedRes = await app.inject({
       method: "GET",
       url: "/health",
@@ -100,6 +100,7 @@ describe("App security pipeline, headers, CORS, bodyLimit & error masking (AC-6.
     });
     expect(allowedRes.statusCode).toBe(200);
     expect(allowedRes.headers["access-control-allow-origin"]).toBe("https://order.bepnha.vn");
+    expect(allowedRes.headers["access-control-allow-credentials"]).toBe("true");
     expect(allowedRes.headers["access-control-expose-headers"]).toBe("Retry-After");
     expect(allowedRes.headers.vary).toBe("Origin");
 
@@ -110,6 +111,7 @@ describe("App security pipeline, headers, CORS, bodyLimit & error masking (AC-6.
     });
     expect(evilRes.statusCode).toBe(200);
     expect(evilRes.headers["access-control-allow-origin"]).toBeUndefined();
+    expect(evilRes.headers["access-control-allow-credentials"]).toBeUndefined();
     expect(evilRes.headers.vary).toBe("Origin");
 
     const preflightRes = await app.inject({
@@ -120,9 +122,10 @@ describe("App security pipeline, headers, CORS, bodyLimit & error masking (AC-6.
     expect(preflightRes.statusCode).toBe(204);
     assertSecurityHeaders(preflightRes.headers);
     expect(preflightRes.headers["access-control-allow-origin"]).toBe("https://order.bepnha.vn");
+    expect(preflightRes.headers["access-control-allow-credentials"]).toBe("true");
   });
 
-  it("returns literal '*' in non-prod wildcard CORS and throws in production (AC-7)", async () => {
+  it("returns literal '*' without credentials in non-prod wildcard CORS and throws in production (AC-5)", async () => {
     const wildcardApp = buildApp({ corsOrigin: "*" });
     try {
       const res = await wildcardApp.inject({
@@ -131,6 +134,7 @@ describe("App security pipeline, headers, CORS, bodyLimit & error masking (AC-6.
         headers: { origin: "https://random-dev-client.local" },
       });
       expect(res.headers["access-control-allow-origin"]).toBe("*");
+      expect(res.headers["access-control-allow-credentials"]).toBeUndefined();
       expect(res.headers.vary).toBe("Origin");
     } finally {
       await wildcardApp.close();
@@ -153,11 +157,15 @@ describe("App security pipeline, headers, CORS, bodyLimit & error masking (AC-6.
     }
   });
 
-  it("includes all sensitive credential and PIN fields in LOGGER_REDACT_PATHS (AC-7)", () => {
+  it("includes all sensitive credential, password change, and PIN fields in LOGGER_REDACT_PATHS (AC-8)", () => {
     expect(LOGGER_REDACT_PATHS).toContain("req.headers.authorization");
     expect(LOGGER_REDACT_PATHS).toContain("req.headers.cookie");
     expect(LOGGER_REDACT_PATHS).toContain("password");
     expect(LOGGER_REDACT_PATHS).toContain("*.password");
+    expect(LOGGER_REDACT_PATHS).toContain("currentPassword");
+    expect(LOGGER_REDACT_PATHS).toContain("*.currentPassword");
+    expect(LOGGER_REDACT_PATHS).toContain("newPassword");
+    expect(LOGGER_REDACT_PATHS).toContain("*.newPassword");
     expect(LOGGER_REDACT_PATHS).toContain("accessToken");
     expect(LOGGER_REDACT_PATHS).toContain("*.accessToken");
     expect(LOGGER_REDACT_PATHS).toContain("sessionPin");

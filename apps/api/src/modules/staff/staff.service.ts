@@ -4,22 +4,28 @@
  * Responsibility:
  * - Authenticates staff/admin credentials with 2-tier bounded rate limiting (`(ip, email)` + `ip`)
  *   and constant-time dummy scrypt checks to prevent account enumeration.
- * - Verifies HS256 JWTs against active DB user records and enforces tenant (`storeId`) scoping
- *   across kitchen board reads, order/item transitions, service requests, availability, and billing.
+ * - Verifies HS256 JWTs against active DB user records and live `users.token_version` (`ver`)
+ *   for instant token revocation across `logout { allDevices: true }` and `change-password`.
+ * - Enforces tenant (`storeId`) scoping across kitchen board reads, order/item transitions,
+ *   service requests, availability, and billing.
  *
  * Flow:
- * - `staff.routes.ts` -> `StaffService` (2-tier rate limit + scrypt/JWT + domain rules) -> `StaffRepository`.
+ * - `staff.routes.ts` -> `StaffService` (2-tier rate limit + scrypt/JWT + `token_version` revocation + domain rules) -> `StaffRepository`.
  *
  * Key Invariants / Edge Cases:
  * - Unknown emails execute `verifyDummyPassword` before returning `401 INVALID_CREDENTIALS`.
- * - Failed logins increment BOTH `(ip, email)` and `ip` tiers; successful login resets ONLY
- *   `(ip, email)` so an attacker cannot clear IP-wide spraying counters with a valid account.
+ * - Failed logins and wrong `currentPassword` attempts share the same `LoginRateLimiter`,
+ *   incrementing BOTH `(ip, email)` and `ip` tiers; success resets ONLY `(ip, email)`.
  * - `ACCOUNT_DISABLED` does not increment login failure counters.
+ * - `toPublicStaffUser` strips `tokenVersion` and `passwordHash` before returning `StaffUserInfo`.
+ * - `changePassword` performs an atomic compare-and-swap on `expectedTokenVersion`; losing a
+ *   concurrent race against another password change or `logout all` returns `401 AUTH_REQUIRED`.
  */
 
 import {
   type StaffBoardCounts,
   type StaffBoardResponse,
+  type StaffChangePasswordBody,
   type StaffLoginBody,
   type StaffLoginResponse,
   type StaffMenuAvailabilityResponse,
@@ -34,7 +40,9 @@ import {
   type UpdateOrderStatusBody,
   calculateSessionSubtotalAmount,
 } from "@ordering-at-table/shared";
+import type { AuthenticatedStaffSession } from "../../lib/authGuard.js";
 import {
+  hashPassword,
   signStaffJwt,
   verifyDummyPassword,
   verifyPassword,
@@ -47,13 +55,32 @@ import {
   throwOrderItemTransitionError,
   throwOrderTransitionError,
 } from "./staff.errors.js";
-import type { StaffRepository, StaffTableBoardRow } from "./staff.repository.js";
+import type {
+  StaffAuthUserRecord,
+  StaffRepository,
+  StaffTableBoardRow,
+} from "./staff.repository.js";
 
 export { StaffAppError } from "./staff.errors.js";
 
 export interface StaffServiceOptions {
   jwtSecret: string;
   rateLimiter?: LoginRateLimiter;
+}
+
+/**
+ * Projects an internal staff user record into the sanitized public `StaffUserInfo` DTO,
+ * ensuring `tokenVersion` and `passwordHash` are never exposed in API JSON responses.
+ */
+function toPublicStaffUser(user: StaffAuthUserRecord): StaffUserInfo {
+  return {
+    id: user.id,
+    storeId: user.storeId,
+    email: user.email,
+    fullName: user.fullName,
+    role: user.role,
+    isActive: user.isActive,
+  };
 }
 
 function mapTableBoardCard(table: StaffTableBoardRow): StaffTableStatusCard {
@@ -138,7 +165,7 @@ export function createStaffService(repository: StaffRepository, options: StaffSe
         throw new StaffAppError(403, "ACCOUNT_DISABLED", "Tài khoản nhân viên đã bị khóa.");
       }
 
-      // Step 5: Clear only the `(ip, email)` counter (never the IP counter) and issue JWT.
+      // Step 5: Clear only the `(ip, email)` counter (never the IP counter) and issue JWT with live `ver`.
       rateLimiter.resetPair(clientIp, normalizedEmail);
 
       const { token, expiresAt } = signStaffJwt(
@@ -146,6 +173,7 @@ export function createStaffService(repository: StaffRepository, options: StaffSe
           sub: user.id,
           storeId: user.storeId,
           role: user.role,
+          ver: user.tokenVersion,
         },
         options.jwtSecret,
       );
@@ -153,28 +181,13 @@ export function createStaffService(repository: StaffRepository, options: StaffSe
       return {
         accessToken: token,
         expiresAt,
-        user: {
-          id: user.id,
-          storeId: user.storeId,
-          email: user.email,
-          fullName: user.fullName,
-          role: user.role,
-          isActive: user.isActive,
-        },
+        user: toPublicStaffUser(user),
       };
     },
 
-    async authenticateBearerToken(authorizationHeader: string | undefined): Promise<StaffUserInfo> {
-      if (!authorizationHeader) {
-        throw new StaffAppError(401, "AUTH_REQUIRED", "Vui lòng đăng nhập nhân viên.");
-      }
-      const match = authorizationHeader.match(/^Bearer\s+(.+)$/i);
-      const token = match?.[1]?.trim();
-      if (!token) {
-        throw new StaffAppError(401, "AUTH_REQUIRED", "Token xác thực không hợp lệ.");
-      }
-
-      const payload = verifyStaffJwt(token, options.jwtSecret);
+    async authenticateToken(rawToken: string): Promise<AuthenticatedStaffSession> {
+      // Step 1: Verify HS256 signature, integer `ver >= 1`, and expiration timestamp.
+      const payload = verifyStaffJwt(rawToken, options.jwtSecret);
       if (!payload) {
         throw new StaffAppError(
           401,
@@ -183,8 +196,14 @@ export function createStaffService(repository: StaffRepository, options: StaffSe
         );
       }
 
+      // Step 2: Re-verify live account status, store tenant, and `token_version` against the database.
       const user = await repository.findUserById(payload.sub);
-      if (!user || !user.isActive || user.storeId !== payload.storeId) {
+      if (
+        !user ||
+        !user.isActive ||
+        user.storeId !== payload.storeId ||
+        user.tokenVersion !== payload.ver
+      ) {
         throw new StaffAppError(
           401,
           "AUTH_REQUIRED",
@@ -192,7 +211,101 @@ export function createStaffService(repository: StaffRepository, options: StaffSe
         );
       }
 
-      return user;
+      // Step 3: Return sanitized `StaffUserInfo` alongside internal `tokenVersion`.
+      return {
+        user: toPublicStaffUser(user),
+        tokenVersion: user.tokenVersion,
+      };
+    },
+
+    async logoutAllDevices(userId: string): Promise<void> {
+      // Increment `users.token_version` atomically so every previously issued JWT becomes invalid.
+      const result = await repository.incrementTokenVersion(userId);
+      if (!result.ok) {
+        throw new StaffAppError(
+          401,
+          "AUTH_REQUIRED",
+          "Tài khoản không còn hiệu lực. Vui lòng đăng nhập lại.",
+        );
+      }
+    },
+
+    async changePassword(
+      user: StaffUserInfo,
+      expectedTokenVersion: number,
+      input: StaffChangePasswordBody,
+      clientIp: string,
+    ): Promise<StaffLoginResponse> {
+      // Step 1: Share the 2-tier `LoginRateLimiter` to throttle `currentPassword` brute-force attempts.
+      const normalizedEmail = user.email.trim().toLowerCase();
+      const limitCheck = rateLimiter.checkLogin(clientIp, normalizedEmail);
+      if (!limitCheck.allowed) {
+        throw new StaffAppError(
+          429,
+          "TOO_MANY_REQUESTS",
+          "Bạn đã nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau.",
+          {
+            retryAfterSeconds: limitCheck.retryAfterSeconds,
+            details: { retryAfterSeconds: limitCheck.retryAfterSeconds },
+          },
+        );
+      }
+
+      // Step 2: Reload the full user record (including `passwordHash` & `tokenVersion`) and ensure session freshness.
+      const record = await repository.findUserByEmail(normalizedEmail);
+      if (
+        !record ||
+        record.id !== user.id ||
+        !record.isActive ||
+        record.tokenVersion !== expectedTokenVersion
+      ) {
+        throw new StaffAppError(
+          401,
+          "AUTH_REQUIRED",
+          "Phiên đăng nhập không còn hiệu lực. Vui lòng đăng nhập lại.",
+        );
+      }
+
+      // Step 3: Verify `currentPassword` in constant time; record rate-limit failure on mismatch.
+      const currentPasswordValid = await verifyPassword(input.currentPassword, record.passwordHash);
+      if (!currentPasswordValid) {
+        rateLimiter.recordLoginFailure(clientIp, normalizedEmail);
+        throw new StaffAppError(401, "INVALID_CREDENTIALS", "Mật khẩu hiện tại không đúng.");
+      }
+
+      // Step 4: Hash `newPassword` and atomically swap password + bump `token_version` under expected version guard.
+      const nextPasswordHash = await hashPassword(input.newPassword);
+      const updated = await repository.changeUserPassword({
+        userId: user.id,
+        passwordHash: nextPasswordHash,
+        expectedTokenVersion,
+      });
+      if (!updated.ok) {
+        throw new StaffAppError(
+          401,
+          "AUTH_REQUIRED",
+          "Phiên đăng nhập đã thay đổi. Vui lòng đăng nhập lại.",
+        );
+      }
+
+      // Step 5: Reset only the `(ip, email)` pair counter (never the IP counter) and sign a fresh JWT.
+      rateLimiter.resetPair(clientIp, normalizedEmail);
+
+      const { token, expiresAt } = signStaffJwt(
+        {
+          sub: updated.user.id,
+          storeId: updated.user.storeId,
+          role: updated.user.role,
+          ver: updated.user.tokenVersion,
+        },
+        options.jwtSecret,
+      );
+
+      return {
+        accessToken: token,
+        expiresAt,
+        user: toPublicStaffUser(updated.user),
+      };
     },
 
     async getBoard(storeId: string, includeHistory: boolean): Promise<StaffBoardResponse> {

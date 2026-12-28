@@ -4,9 +4,9 @@
  * Responsibility:
  * - Loads the nearest local `.env` file during non-test execution without overwriting shell vars.
  * - Parses and validates runtime security configuration (`JWT_SECRET`, `DATABASE_URL`, `CORS_ORIGIN`,
- *   `TRUST_PROXY`, `BODY_LIMIT_BYTES`) so misconfigured production deployments fail immediately on boot.
- * - Exports the canonical `parseCorsOrigins` parser shared with `securityPlugins.ts` so env parsing
- *   and Fastify CORS registration never drift.
+ *   `TRUST_PROXY`, `BODY_LIMIT_BYTES`, `COOKIE_SECURE`) so misconfigured production deployments fail immediately on boot.
+ * - Exports the canonical `parseCorsOrigins` and `parseCookieSecure` parsers shared across security modules
+ *   so env parsing and Fastify registration never drift.
  *
  * Flow:
  * - `loadLocalEnvFile()` -> `parseServerEnv(process.env)` -> `createDatabaseClient(env.DATABASE_URL)` & `buildApp(...)`.
@@ -16,6 +16,8 @@
  *   and numeric hop counts (matching Fastify 5.12+ fail-closed behavior) so arbitrary
  *   `X-Forwarded-For` headers can never spoof client IPs.
  * - `BODY_LIMIT_BYTES` defaults to `131_072` (128 KiB) and is clamped to `[16_384, 1_048_576]`.
+ * - `COOKIE_SECURE` defaults to `true` in `production` and `false` in `development`/`test`;
+ *   explicitly setting `COOKIE_SECURE="false"` in `production` throws fail-fast (matching HTTPS ADR-0002).
  * - In `NODE_ENV === "production"`, `JWT_SECRET` (>= 32 chars), `DATABASE_URL` (`postgres://` / `postgresql://`),
  *   and explicit `CORS_ORIGIN` (no `*` wildcard) are all mandatory.
  */
@@ -255,6 +257,33 @@ function parseBodyLimitBytes(rawValue: string | undefined): number {
   return value;
 }
 
+/**
+ * Parses `COOKIE_SECURE` from env with fail-fast production enforcement.
+ * Defaults to `true` when `NODE_ENV === "production"` and `false` otherwise.
+ * Rejects `"false"` in production and any value other than `"true"` or `"false"`.
+ */
+export function parseCookieSecure(rawValue: string | undefined, nodeEnv: string): boolean {
+  const trimmed = rawValue?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return nodeEnv === "production";
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (lower === "true") {
+    return true;
+  }
+  if (lower === "false") {
+    if (nodeEnv === "production") {
+      throw new Error(
+        'COOKIE_SECURE="false" is forbidden in production environment (HTTPS is required for Secure cookies).',
+      );
+    }
+    return false;
+  }
+
+  throw new Error('COOKIE_SECURE must be "true" or "false".');
+}
+
 const baseEnvSchema = z.object({
   API_PORT: z.coerce.number().int().min(1).max(65535).default(3001),
   API_HOST: z.string().min(1).default("0.0.0.0"),
@@ -264,6 +293,7 @@ const baseEnvSchema = z.object({
   CORS_ORIGIN: z.string().optional(),
   TRUST_PROXY: z.string().optional(),
   BODY_LIMIT_BYTES: z.string().optional(),
+  COOKIE_SECURE: z.string().optional(),
 });
 
 export interface ParsedServerEnv {
@@ -275,20 +305,22 @@ export interface ParsedServerEnv {
   CORS_ORIGIN?: string;
   TRUST_PROXY: TrustProxyConfig;
   BODY_LIMIT_BYTES: number;
+  COOKIE_SECURE: boolean;
 }
 
 /**
  * Validates runtime environment variables and fails fast when security-critical settings
- * (`JWT_SECRET`, `DATABASE_URL`, `CORS_ORIGIN`, `TRUST_PROXY`, `BODY_LIMIT_BYTES`) are
- * missing or unsafe.
+ * (`JWT_SECRET`, `DATABASE_URL`, `CORS_ORIGIN`, `TRUST_PROXY`, `BODY_LIMIT_BYTES`, `COOKIE_SECURE`)
+ * are missing or unsafe.
  */
 export function parseServerEnv(rawEnv: NodeJS.ProcessEnv = process.env): ParsedServerEnv {
-  // Step 1: Parse base scalar variables and bounded security controls (`TRUST_PROXY`, `BODY_LIMIT_BYTES`).
+  // Step 1: Parse base scalar variables and bounded security controls (`TRUST_PROXY`, `BODY_LIMIT_BYTES`, `COOKIE_SECURE`).
   const base = baseEnvSchema.parse(rawEnv);
   const trustProxy = parseTrustProxy(base.TRUST_PROXY);
   const bodyLimitBytes = parseBodyLimitBytes(base.BODY_LIMIT_BYTES);
   const databaseUrl = parseDatabaseUrlEnv(base.DATABASE_URL, base.NODE_ENV);
   const corsOrigin = parseCorsOrigins(base.CORS_ORIGIN, base.NODE_ENV)?.normalized;
+  const cookieSecure = parseCookieSecure(base.COOKIE_SECURE, base.NODE_ENV);
 
   // Step 2: Allow test-only JWT fallback when NODE_ENV === "test"; otherwise enforce >= 32 chars.
   if (base.NODE_ENV === "test") {
@@ -303,6 +335,7 @@ export function parseServerEnv(rawEnv: NodeJS.ProcessEnv = process.env): ParsedS
       CORS_ORIGIN: corsOrigin,
       TRUST_PROXY: trustProxy,
       BODY_LIMIT_BYTES: bodyLimitBytes,
+      COOKIE_SECURE: cookieSecure,
     };
   }
 
@@ -320,5 +353,6 @@ export function parseServerEnv(rawEnv: NodeJS.ProcessEnv = process.env): ParsedS
     CORS_ORIGIN: corsOrigin,
     TRUST_PROXY: trustProxy,
     BODY_LIMIT_BYTES: bodyLimitBytes,
+    COOKIE_SECURE: cookieSecure,
   };
 }

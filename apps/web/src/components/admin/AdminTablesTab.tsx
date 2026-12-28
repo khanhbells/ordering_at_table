@@ -7,7 +7,6 @@ import { AdminTableCard } from "./AdminTableCard.js";
 import { AdminTableModal, type TableModalTarget } from "./AdminTableModal.js";
 
 interface AdminTablesTabProps {
-  token: string;
   tablesData: AdminTablesResponse;
   onRefresh: () => Promise<void>;
   onSuccess: (message: string) => void;
@@ -17,7 +16,6 @@ interface AdminTablesTabProps {
 }
 
 export function AdminTablesTab({
-  token,
   tablesData,
   onRefresh,
   onSuccess,
@@ -60,7 +58,7 @@ export function AdminTablesTab({
   async function handleQuickToggleArea(area: AdminAreaInfo) {
     setInlineError(null);
     try {
-      await updateAdminArea(token, area.id, { isActive: !area.isActive });
+      await updateAdminArea(area.id, { isActive: !area.isActive });
       await onRefresh();
       onSuccess(
         area.isActive ? `Đã ẩn khu vực "${area.name}".` : `Đã khôi phục khu vực "${area.name}".`,
@@ -73,7 +71,7 @@ export function AdminTablesTab({
   async function handleQuickToggleTable(table: AdminTableInfo) {
     setInlineError(null);
     try {
-      await updateAdminTable(token, table.id, { isActive: !table.isActive });
+      await updateAdminTable(table.id, { isActive: !table.isActive });
       await onRefresh();
       onSuccess(
         table.isActive
@@ -228,7 +226,6 @@ export function AdminTablesTab({
 
       <AdminAreaModal
         target={areaModal}
-        token={token}
         areas={tablesData.areas}
         onClose={() => setAreaModal(null)}
         onRefresh={onRefresh}
@@ -239,7 +236,6 @@ export function AdminTablesTab({
 
       <AdminTableModal
         target={tableModal}
-        token={token}
         areas={tablesData.areas}
         tables={tablesData.tables}
         onClose={() => setTableModal(null)}
@@ -251,7 +247,6 @@ export function AdminTablesTab({
 
       <AdminRotateQrModal
         tableId={rotateTableId}
-        token={token}
         tables={tablesData.tables}
         onClose={() => setRotateTableId(null)}
         onRefresh={onRefresh}

@@ -9,10 +9,13 @@ import { createStaffSessionRepository } from "./staff.session.repository.js";
 
 export type {
   CancelSessionTxResult,
+  ChangeUserPasswordResult,
   CheckoutSessionTxResult,
+  IncrementTokenVersionResult,
   OrderItemTransitionTxResult,
   OrderTransitionTxResult,
   ResolveServiceRequestResult,
+  StaffAuthUserRecord,
   StaffBoardSnapshotData,
   StaffOrderMutationPayload,
   StaffRepository,

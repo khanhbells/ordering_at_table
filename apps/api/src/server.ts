@@ -15,6 +15,7 @@ async function start(): Promise<void> {
     adminRepository: createPgAdminRepository(db),
     jwtSecret: env.JWT_SECRET,
     corsOrigin: env.CORS_ORIGIN,
+    cookieSecure: env.COOKIE_SECURE,
     trustProxy: env.TRUST_PROXY,
     bodyLimit: env.BODY_LIMIT_BYTES,
   });

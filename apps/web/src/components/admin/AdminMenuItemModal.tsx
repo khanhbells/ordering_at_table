@@ -81,7 +81,6 @@ function validateMenuItemForm(input: {
 
 interface AdminMenuItemModalProps {
   target: ItemModalTarget;
-  token: string;
   categories: AdminCategoryInfo[];
   items: AdminMenuItemInfo[];
   onClose: () => void;
@@ -93,7 +92,6 @@ interface AdminMenuItemModalProps {
 
 export function AdminMenuItemModal({
   target,
-  token,
   categories,
   items,
   onClose,
@@ -177,12 +175,12 @@ export function AdminMenuItemModal({
     setItemSubmitting(true);
     try {
       if (target?.mode === "edit") {
-        await updateAdminMenuItem(token, target.itemId, validated.payload);
+        await updateAdminMenuItem(target.itemId, validated.payload);
         await onRefresh();
         onClose();
         onSuccess(`Đã cập nhật món "${validated.payload.name}".`);
       } else {
-        await createAdminMenuItem(token, validated.payload);
+        await createAdminMenuItem(validated.payload);
         await onRefresh();
         onClose();
         onSuccess(`Đã thêm món "${validated.payload.name}".`);

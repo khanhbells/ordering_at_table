@@ -18,6 +18,7 @@ import {
 } from "@ordering-at-table/shared";
 import { describe, expect, it } from "vitest";
 import { buildApp } from "../../app.js";
+import { STAFF_SESSION_COOKIE_NAME } from "../../lib/authCookie.js";
 import { signStaffJwt } from "../../lib/cryptoAuth.js";
 import { TEST_JWT_SECRET_FALLBACK } from "../../lib/serverEnv.js";
 import type { GuestRepository } from "../guest/guest.repository.js";
@@ -171,6 +172,7 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
       email: "admin@bepnha.local",
       fullName: "Chủ Quán A",
       role: "ADMIN",
+      tokenVersion: 1,
       isActive: true,
       passwordHash: "unused-test-hash",
     },
@@ -180,6 +182,7 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
       email: "staff@bepnha.local",
       fullName: "Nhân Viên A",
       role: "STAFF",
+      tokenVersion: 1,
       isActive: true,
       passwordHash: "unused-test-hash",
     },
@@ -189,6 +192,7 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
       email: "disabled@bepnha.local",
       fullName: "Admin Bị Khóa",
       role: "ADMIN",
+      tokenVersion: 1,
       isActive: false,
       passwordHash: "unused-test-hash",
     },
@@ -879,7 +883,23 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
       const user = usersList.find((u) => u.id === id);
       if (!user) return null;
       const { passwordHash: _p, ...info } = user;
-      return info;
+      return { ...info };
+    },
+    async incrementTokenVersion(id) {
+      const user = usersList.find((u) => u.id === id && u.isActive);
+      if (!user) return { ok: false, reason: "NOT_FOUND_OR_INACTIVE" };
+      user.tokenVersion += 1;
+      return { ok: true, tokenVersion: user.tokenVersion };
+    },
+    async changeUserPassword(input) {
+      const user = usersList.find(
+        (u) => u.id === input.userId && u.isActive && u.tokenVersion === input.expectedTokenVersion,
+      );
+      if (!user) return { ok: false, reason: "TOKEN_VERSION_CONFLICT_OR_INACTIVE" };
+      user.passwordHash = input.passwordHash;
+      user.tokenVersion += 1;
+      const { passwordHash: _p, ...info } = user;
+      return { ok: true, user: { ...info } };
     },
     async getBoardSnapshot() {
       return { orders: [], historyOrders: [], serviceRequests: [], tables: [] };
@@ -1030,15 +1050,15 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
   });
 
   const adminToken = signStaffJwt(
-    { sub: ADMIN_A_ID, storeId: STORE_A_ID, role: "ADMIN" },
+    { sub: ADMIN_A_ID, storeId: STORE_A_ID, role: "ADMIN", ver: 1 },
     TEST_JWT_SECRET_FALLBACK,
   ).token;
   const staffToken = signStaffJwt(
-    { sub: STAFF_A_ID, storeId: STORE_A_ID, role: "STAFF" },
+    { sub: STAFF_A_ID, storeId: STORE_A_ID, role: "STAFF", ver: 1 },
     TEST_JWT_SECRET_FALLBACK,
   ).token;
   const disabledAdminToken = signStaffJwt(
-    { sub: DISABLED_ADMIN_ID, storeId: STORE_A_ID, role: "ADMIN" },
+    { sub: DISABLED_ADMIN_ID, storeId: STORE_A_ID, role: "ADMIN", ver: 1 },
     TEST_JWT_SECRET_FALLBACK,
   ).token;
 
@@ -1047,6 +1067,7 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
     adminToken,
     staffToken,
     disabledAdminToken,
+    usersList,
     activeSessions,
     historicalOrderItems,
     optionsList,
@@ -1588,5 +1609,64 @@ describe("Admin API (SPEC-005)", () => {
     expect(bill.totalAmount).toBe(110000);
 
     await app.close();
+  });
+
+  it("SPEC-009 AC-3 & AC-4: authenticates /api/admin/* via HttpOnly cookie, enforces CSRF Origin check, and honors token_version revocation", async () => {
+    const { app, adminToken, usersList } = createTestHarness();
+    const adminCookie = `${STAFF_SESSION_COOKIE_NAME}=${adminToken}`;
+
+    try {
+      // GET /api/admin/menu works via Cookie without Origin
+      const menuRes = await app.inject({
+        method: "GET",
+        url: "/api/admin/menu",
+        headers: { cookie: adminCookie },
+      });
+      expect(menuRes.statusCode).toBe(200);
+
+      // Cookie mutation without Origin or with evil Origin -> 403 FORBIDDEN (CSRF_ORIGIN_MISMATCH)
+      const missingOriginMut = await app.inject({
+        method: "POST",
+        url: "/api/admin/categories",
+        headers: { cookie: adminCookie },
+        payload: { name: "CSRF Cat", sortOrder: 10 },
+      });
+      expect(missingOriginMut.statusCode).toBe(403);
+      expect(missingOriginMut.json().error).toMatchObject({
+        code: "FORBIDDEN",
+        details: { reason: "CSRF_ORIGIN_MISMATCH" },
+      });
+
+      const evilOriginMut = await app.inject({
+        method: "POST",
+        url: "/api/admin/categories",
+        headers: { cookie: adminCookie, origin: "https://evil.attacker.example" },
+        payload: { name: "CSRF Cat", sortOrder: 10 },
+      });
+      expect(evilOriginMut.statusCode).toBe(403);
+
+      // Cookie mutation with allowlisted dev Origin -> 201 Created
+      const validOriginMut = await app.inject({
+        method: "POST",
+        url: "/api/admin/categories",
+        headers: { cookie: adminCookie, origin: "http://localhost:5173" },
+        payload: { name: "Tráng miệng Cookie", sortOrder: 10 },
+      });
+      expect(validOriginMut.statusCode).toBe(201);
+
+      // Revoking token_version blocks admin Cookie immediately
+      const adminUser = usersList.find((u) => u.id === ADMIN_A_ID);
+      if (adminUser) adminUser.tokenVersion += 1;
+
+      const revokedAdmin = await app.inject({
+        method: "GET",
+        url: "/api/admin/menu",
+        headers: { cookie: adminCookie },
+      });
+      expect(revokedAdmin.statusCode).toBe(401);
+      expect(revokedAdmin.json().error.code).toBe("AUTH_REQUIRED");
+    } finally {
+      await app.close();
+    }
   });
 });

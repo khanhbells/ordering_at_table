@@ -1,6 +1,6 @@
 import type { StaffUserInfo } from "@ordering-at-table/shared";
 import { useState } from "react";
-import { StaffApiClientError, setStoredStaffToken, staffLogin } from "../lib/staffApi.js";
+import { StaffApiClientError, clearLegacyStoredStaffToken, staffLogin } from "../lib/staffApi.js";
 
 interface StaffLoginPageProps {
   onLoginSuccess: (user: StaffUserInfo) => void;
@@ -28,7 +28,8 @@ export function StaffLoginPage({ onLoginSuccess, onNavigateHome }: StaffLoginPag
         email: normalizedEmail,
         password,
       });
-      setStoredStaffToken(response.accessToken);
+      // Backend sets the HttpOnly session cookie; clear any legacy localStorage token and keep only user info in memory.
+      clearLegacyStoredStaffToken();
       onLoginSuccess(response.user);
     } catch (error) {
       if (error instanceof StaffApiClientError) {

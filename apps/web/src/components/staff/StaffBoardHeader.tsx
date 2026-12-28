@@ -13,6 +13,7 @@ interface StaffBoardHeaderProps {
   onRefresh: () => void;
   onNavigateAdmin?: () => void;
   onNavigateHome: () => void;
+  onOpenAccountModal: () => void;
   onLogout: () => void;
   onSelectTab: (tab: StaffTabKey) => void;
 }
@@ -27,6 +28,7 @@ export function StaffBoardHeader({
   onRefresh,
   onNavigateAdmin,
   onNavigateHome,
+  onOpenAccountModal,
   onLogout,
   onSelectTab,
 }: StaffBoardHeaderProps) {
@@ -88,6 +90,13 @@ export function StaffBoardHeader({
             className="rounded-xl border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-100"
           >
             Trang chủ
+          </button>
+          <button
+            type="button"
+            onClick={onOpenAccountModal}
+            className="rounded-xl border border-stone-200 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+          >
+            Đổi mật khẩu
           </button>
           <button
             type="button"

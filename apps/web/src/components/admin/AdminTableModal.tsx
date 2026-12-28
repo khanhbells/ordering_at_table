@@ -54,7 +54,6 @@ function validateTableForm(input: {
 
 interface AdminTableModalProps {
   target: TableModalTarget;
-  token: string;
   areas: AdminAreaInfo[];
   tables: AdminTableInfo[];
   onClose: () => void;
@@ -66,7 +65,6 @@ interface AdminTableModalProps {
 
 export function AdminTableModal({
   target,
-  token,
   areas,
   tables,
   onClose,
@@ -136,12 +134,12 @@ export function AdminTableModal({
     setTableSubmitting(true);
     try {
       if (target?.mode === "edit") {
-        await updateAdminTable(token, target.tableId, validated.payload);
+        await updateAdminTable(target.tableId, validated.payload);
         await onRefresh();
         onClose();
         onSuccess(`Đã cập nhật bàn ${validated.payload.code}.`);
       } else {
-        await createAdminTable(token, validated.payload);
+        await createAdminTable(validated.payload);
         await onRefresh();
         onClose();
         onSuccess(`Đã tạo bàn ${validated.payload.code} kèm mã QR mới.`);

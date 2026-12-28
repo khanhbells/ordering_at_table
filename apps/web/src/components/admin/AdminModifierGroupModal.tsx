@@ -72,7 +72,6 @@ function validateModifierGroupForm(input: {
 
 interface AdminModifierGroupModalProps {
   target: GroupModalTarget;
-  token: string;
   modifierGroups: AdminModifierGroupInfo[];
   onClose: () => void;
   onRefresh: () => Promise<void>;
@@ -83,7 +82,6 @@ interface AdminModifierGroupModalProps {
 
 export function AdminModifierGroupModal({
   target,
-  token,
   modifierGroups,
   onClose,
   onRefresh,
@@ -175,12 +173,12 @@ export function AdminModifierGroupModal({
     setGroupSubmitting(true);
     try {
       if (target?.mode === "edit") {
-        await updateAdminModifierGroup(token, target.groupId, validated.payload);
+        await updateAdminModifierGroup(target.groupId, validated.payload);
         await onRefresh();
         onClose();
         onSuccess(`Đã cập nhật nhóm tùy chọn "${validated.payload.name}".`);
       } else {
-        await createAdminModifierGroup(token, validated.payload);
+        await createAdminModifierGroup(validated.payload);
         await onRefresh();
         onClose();
         onSuccess(`Đã tạo nhóm tùy chọn "${validated.payload.name}".`);

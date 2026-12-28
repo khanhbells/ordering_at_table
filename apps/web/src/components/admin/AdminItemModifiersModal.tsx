@@ -6,7 +6,6 @@ import { ModalDialog } from "../ModalDialog.js";
 
 interface AdminItemModifiersModalProps {
   itemId: string | null;
-  token: string;
   items: AdminMenuItemInfo[];
   modifierGroups: AdminModifierGroupInfo[];
   onClose: () => void;
@@ -18,7 +17,6 @@ interface AdminItemModifiersModalProps {
 
 export function AdminItemModifiersModal({
   itemId,
-  token,
   items,
   modifierGroups,
   onClose,
@@ -61,7 +59,7 @@ export function AdminItemModifiersModal({
     setAttachError(null);
     setAttachSubmitting(true);
     try {
-      await replaceAdminMenuItemModifierGroups(token, itemId, {
+      await replaceAdminMenuItemModifierGroups(itemId, {
         groupIds: selectedGroupIds,
       });
       await onRefresh();
