@@ -28,37 +28,6 @@
           }
         }
       }
-    },
-    {
-      "include": [
-        "apps/api/src/modules/admin/admin.repository.ts",
-        "apps/api/src/modules/staff/staff.repository.ts",
-        "apps/api/src/modules/staff/staff.service.ts",
-        "apps/api/src/modules/guest/guest.repository.ts",
-        "apps/api/src/modules/guest/guest.service.ts",
-        "apps/web/src/pages/GuestTablePage.tsx",
-        "apps/web/src/pages/StaffBoardPage.tsx",
-        "apps/web/src/components/staff/StaffCheckoutBillModal.tsx",
-        "apps/web/src/components/admin/AdminMenuTab.tsx",
-        "apps/web/src/components/admin/AdminModifiersTab.tsx",
-        "apps/web/src/components/admin/AdminTablesTab.tsx",
-        "apps/web/src/components/admin/AdminQrPrintTab.tsx",
-        "apps/web/src/components/admin/AdminStoreSettingsTab.tsx",
-        "packages/shared/src/guest.ts",
-        "packages/shared/src/admin.ts"
-      ],
-      "linter": {
-        "rules": {
-          "complexity": {
-            "noExcessiveCognitiveComplexity": {
-              "level": "warn",
-              "options": {
-                "maxAllowedComplexity": 20
-              }
-            }
-          }
-        }
-      }
     }
   ],
   "formatter": {

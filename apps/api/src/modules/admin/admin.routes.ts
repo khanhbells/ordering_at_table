@@ -1,6 +1,5 @@
 import {
   type AdminApiErrorCode,
-  type AdminApiErrorResponse,
   adminAreaIdParamsSchema,
   adminCategoryIdParamsSchema,
   adminMenuItemIdParamsSchema,
@@ -23,16 +22,19 @@ import {
   updateTableBodySchema,
 } from "@ordering-at-table/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { ZodError } from "zod";
 import {
+  type StaffTokenAuthenticator,
   createStaffAuthGuard,
   getAuthenticatedStaffUser,
   requireRoles,
-} from "../staff/staff.auth.js";
-import { StaffAppError, type StaffService } from "../staff/staff.service.js";
+} from "../../lib/authGuard.js";
+import { type HttpAppError, sendRouteError } from "../../lib/httpError.js";
 import { AdminAppError, type AdminService } from "./admin.service.js";
 
-function mapStaffAuthErrorCode(code: StaffAppError["code"]): AdminApiErrorCode {
+function mapAdminErrorCode(code: string, error: HttpAppError): AdminApiErrorCode {
+  if (error instanceof AdminAppError) {
+    return error.code;
+  }
   if (code === "AUTH_REQUIRED" || code === "FORBIDDEN" || code === "VALIDATION_ERROR") {
     return code;
   }
@@ -40,48 +42,15 @@ function mapStaffAuthErrorCode(code: StaffAppError["code"]): AdminApiErrorCode {
 }
 
 function handleAdminRouteError(reply: FastifyReply, error: unknown): FastifyReply {
-  if (error instanceof ZodError) {
-    const payload: AdminApiErrorResponse = {
-      error: {
-        code: "VALIDATION_ERROR",
-        message: "Dữ liệu đầu vào không hợp lệ.",
-        details: { issues: error.issues },
-      },
-    };
-    return reply.code(400).send(payload);
-  }
-
-  if (error instanceof AdminAppError) {
-    const payload: AdminApiErrorResponse = {
-      error: {
-        code: error.code,
-        message: error.message,
-        ...(error.details ? { details: error.details } : {}),
-      },
-    };
-    return reply.code(error.statusCode).send(payload);
-  }
-
-  if (error instanceof StaffAppError) {
-    const payload: AdminApiErrorResponse = {
-      error: {
-        code: mapStaffAuthErrorCode(error.code),
-        message: error.message,
-        ...(error.details ? { details: error.details } : {}),
-      },
-    };
-    return reply.code(error.statusCode).send(payload);
-  }
-
-  throw error;
+  return sendRouteError(reply, error, { mapErrorCode: mapAdminErrorCode });
 }
 
 export function registerAdminRoutes(
   app: FastifyInstance,
   adminService: AdminService,
-  staffService: StaffService,
+  authenticator: StaffTokenAuthenticator,
 ): void {
-  const requireStaffAuth = createStaffAuthGuard(staffService);
+  const requireStaffAuth = createStaffAuthGuard(authenticator);
   const requireAdminRole = requireRoles("ADMIN");
 
   app.register(async (adminApp) => {

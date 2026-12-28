@@ -7,6 +7,87 @@ import {
   normalizeQrBaseUrl,
 } from "../../lib/adminView.js";
 
+interface QrPrintCardProps {
+  table: AdminTableInfo;
+  displayStoreName: string;
+  isSelected: boolean;
+  includeInPrint: boolean;
+  baseUrlValid: boolean;
+  guestUrl: string;
+  dataUrl: string | undefined;
+  onToggleSelection: (tableId: string) => void;
+  onPrintSingle: (table: AdminTableInfo) => void;
+}
+
+function QrPrintCard({
+  table,
+  displayStoreName,
+  isSelected,
+  includeInPrint,
+  baseUrlValid,
+  guestUrl,
+  dataUrl,
+  onToggleSelection,
+  onPrintSingle,
+}: QrPrintCardProps) {
+  return (
+    <article
+      className={`qr-print-card flex flex-col items-center rounded-2xl border p-5 text-center shadow-xs transition ${
+        isSelected ? "border-amber-300 bg-white" : "border-stone-200 bg-stone-50/70 opacity-70"
+      } ${includeInPrint ? "" : "print:hidden"}`}
+    >
+      <div className="no-print mb-3 flex w-full items-center justify-between border-b border-stone-100 pb-2">
+        <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-stone-700">
+          <input
+            type="checkbox"
+            checked={isSelected}
+            onChange={() => onToggleSelection(table.id)}
+            className="h-4 w-4 accent-amber-600"
+          />
+          <span>Chọn in</span>
+        </label>
+        <button
+          type="button"
+          disabled={!baseUrlValid || !dataUrl}
+          onClick={() => onPrintSingle(table)}
+          className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+        >
+          In bàn này
+        </button>
+      </div>
+
+      <p className="text-xs font-bold uppercase tracking-wider text-amber-800">
+        {displayStoreName}
+      </p>
+      <p className="mt-0.5 text-xs text-stone-500">
+        {table.areaName ?? "Khu vực chung"} · {table.capacity} chỗ
+      </p>
+      <h3 className="mt-1 text-lg font-extrabold text-stone-900">
+        {table.name} ({table.code})
+      </h3>
+
+      <div className="my-3 flex h-48 w-48 items-center justify-center rounded-xl border border-stone-200 bg-white p-2">
+        {dataUrl ? (
+          <img
+            src={dataUrl}
+            alt={`Mã QR ${table.name} (${table.code})`}
+            className="h-full w-full object-contain"
+          />
+        ) : (
+          <span className="text-xs text-stone-400">
+            {baseUrlValid ? "Đang tạo QR..." : "URL gốc chưa hợp lệ"}
+          </span>
+        )}
+      </div>
+
+      <p className="text-sm font-semibold text-stone-900">Quét mã để gọi món</p>
+      {guestUrl ? (
+        <p className="mt-1 break-all font-mono text-[10px] text-stone-500">{guestUrl}</p>
+      ) : null}
+    </article>
+  );
+}
+
 interface AdminQrPrintTabProps {
   tablesData: AdminTablesResponse;
   storeName: string;
@@ -34,7 +115,6 @@ export function AdminQrPrintTab({
     [tablesData.tables, areaFilter],
   );
 
-  // Sync selection when focusedTableId is passed from AdminTablesTab or on first active-table load
   useEffect(() => {
     const activeIds = new Set(tablesData.tables.filter((t) => t.isActive).map((t) => t.id));
     if (focusedTableId && activeIds.has(focusedTableId)) {
@@ -52,7 +132,6 @@ export function AdminQrPrintTab({
     setSelectedTableIds((prev) => prev.filter((id) => activeIds.has(id)));
   }, [tablesData.tables, focusedTableId, onClearFocusedTable]);
 
-  // Trigger window.print() after React commits singlePrintTableId / print:hidden state
   useEffect(() => {
     if (printTriggerSeq === 0) {
       return;
@@ -71,7 +150,6 @@ export function AdminQrPrintTab({
     };
   }, [printTriggerSeq]);
 
-  // Clear single-table print isolation after print dialog closes
   useEffect(() => {
     const handleAfterPrint = () => {
       setSinglePrintTableId(null);
@@ -163,7 +241,6 @@ export function AdminQrPrintTab({
 
   return (
     <div className="space-y-5">
-      {/* Controls bar (hidden on print) */}
       <section className="no-print space-y-4 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -241,7 +318,6 @@ export function AdminQrPrintTab({
         </div>
       </section>
 
-      {/* Printable QR Grid */}
       {printableTables.length === 0 ? (
         <div className="no-print rounded-2xl border border-stone-200 bg-white p-8 text-center text-sm text-stone-500">
           Không có bàn đang hoạt động nào trong khu vực đã chọn.
@@ -256,68 +332,20 @@ export function AdminQrPrintTab({
               const guestUrl = baseUrlValidation.valid
                 ? buildTableGuestQrUrl(baseUrlValidation.url, table.qrToken)
                 : "";
-              const dataUrl = qrDataUrls[table.id];
 
               return (
-                <article
+                <QrPrintCard
                   key={table.id}
-                  className={`qr-print-card flex flex-col items-center rounded-2xl border p-5 text-center shadow-xs transition ${
-                    isSelected
-                      ? "border-amber-300 bg-white"
-                      : "border-stone-200 bg-stone-50/70 opacity-70"
-                  } ${includeInPrint ? "" : "print:hidden"}`}
-                >
-                  <div className="no-print mb-3 flex w-full items-center justify-between border-b border-stone-100 pb-2">
-                    <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-stone-700">
-                      <input
-                        type="checkbox"
-                        checked={isSelected}
-                        onChange={() => toggleTableSelection(table.id)}
-                        className="h-4 w-4 accent-amber-600"
-                      />
-                      <span>Chọn in</span>
-                    </label>
-                    <button
-                      type="button"
-                      disabled={!baseUrlValidation.valid || !dataUrl}
-                      onClick={() => handlePrintSingle(table)}
-                      className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
-                    >
-                      In bàn này
-                    </button>
-                  </div>
-
-                  <p className="text-xs font-bold uppercase tracking-wider text-amber-800">
-                    {displayStoreName}
-                  </p>
-                  <p className="mt-0.5 text-xs text-stone-500">
-                    {table.areaName ?? "Khu vực chung"} · {table.capacity} chỗ
-                  </p>
-                  <h3 className="mt-1 text-lg font-extrabold text-stone-900">
-                    {table.name} ({table.code})
-                  </h3>
-
-                  <div className="my-3 flex h-48 w-48 items-center justify-center rounded-xl border border-stone-200 bg-white p-2">
-                    {dataUrl ? (
-                      <img
-                        src={dataUrl}
-                        alt={`Mã QR ${table.name} (${table.code})`}
-                        className="h-full w-full object-contain"
-                      />
-                    ) : (
-                      <span className="text-xs text-stone-400">
-                        {baseUrlValidation.valid ? "Đang tạo QR..." : "URL gốc chưa hợp lệ"}
-                      </span>
-                    )}
-                  </div>
-
-                  <p className="text-sm font-semibold text-stone-900">Quét mã để gọi món</p>
-                  {guestUrl ? (
-                    <p className="mt-1 break-all font-mono text-[10px] text-stone-500">
-                      {guestUrl}
-                    </p>
-                  ) : null}
-                </article>
+                  table={table}
+                  displayStoreName={displayStoreName}
+                  isSelected={isSelected}
+                  includeInPrint={includeInPrint}
+                  baseUrlValid={baseUrlValidation.valid}
+                  guestUrl={guestUrl}
+                  dataUrl={qrDataUrls[table.id]}
+                  onToggleSelection={toggleTableSelection}
+                  onPrintSingle={handlePrintSingle}
+                />
               );
             })}
           </div>

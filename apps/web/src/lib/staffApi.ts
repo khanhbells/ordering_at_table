@@ -2,7 +2,6 @@ import type {
   CancelSessionBody,
   CheckoutSessionBody,
   StaffApiErrorCode,
-  StaffApiErrorResponse,
   StaffBoardResponse,
   StaffCancelSessionResponse,
   StaffCheckoutSessionResponse,
@@ -21,8 +20,7 @@ import type {
   UpdateOrderItemStatusBody,
   UpdateOrderStatusBody,
 } from "@ordering-at-table/shared";
-
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
+import { requestJsonCore } from "./httpClient.js";
 
 export const STAFF_TOKEN_STORAGE_KEY = "oat_staff_token";
 
@@ -73,7 +71,7 @@ export function clearStoredStaffToken(): void {
   }
 }
 
-async function requestStaffJson<T>(
+function requestStaffJson<T>(
   path: string,
   options: {
     token?: string;
@@ -81,41 +79,12 @@ async function requestStaffJson<T>(
     body?: unknown;
   } = {},
 ): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (options.body !== undefined) {
-    headers["Content-Type"] = "application/json";
-  }
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
-  }
-
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    method: options.method ?? "GET",
-    headers,
-    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  return requestJsonCore<T, StaffApiErrorCode>(path, {
+    ...options,
+    defaultErrorCode: "INTERNAL_ERROR",
+    createError: ({ status, code, message, details, retryAfterSeconds }) =>
+      new StaffApiClientError(status, code, message, details, retryAfterSeconds),
   });
-
-  if (!response.ok) {
-    let payload: StaffApiErrorResponse | null = null;
-    try {
-      payload = (await response.json()) as StaffApiErrorResponse;
-    } catch {
-      payload = null;
-    }
-    const retryAfterHeader = response.headers.get("retry-after");
-    const parsedRetryAfter = retryAfterHeader ? Number(retryAfterHeader) : Number.NaN;
-    const retryAfterSeconds = Number.isFinite(parsedRetryAfter) ? parsedRetryAfter : undefined;
-
-    throw new StaffApiClientError(
-      response.status,
-      payload?.error?.code ?? "INTERNAL_ERROR",
-      payload?.error?.message ?? `Yêu cầu thất bại (HTTP ${response.status})`,
-      payload?.error?.details,
-      retryAfterSeconds,
-    );
-  }
-
-  return (await response.json()) as T;
 }
 
 export function staffLogin(body: StaffLoginBody): Promise<StaffLoginResponse> {

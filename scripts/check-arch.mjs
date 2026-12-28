@@ -27,33 +27,16 @@ const SCAN_ROOTS = ["packages/shared/src", "apps/api/src", "apps/web/src"];
 export const MAX_PRODUCTION_FILE_LINES = 500;
 
 /**
- * Ratchet ceiling for existing oversized files (as of SPEC-005).
- * Rule: NONE of these files may grow by even +1 line; split into sub-modules/components
- * before adding new behavior, then lower or remove the entry once <= 500 lines.
+ * Ratchet ceiling for legacy oversized files (cleared in SPEC-006; zero exceptions allowed).
+ * Every production file must stay <= MAX_PRODUCTION_FILE_LINES (500).
  */
-export const LEGACY_FILE_LINE_RATCHET = {
-  "apps/web/src/pages/GuestTablePage.tsx": 1983,
-  "apps/api/src/modules/staff/staff.repository.ts": 1773,
-  "apps/api/src/modules/admin/admin.repository.ts": 1281,
-  "apps/web/src/pages/StaffBoardPage.tsx": 1270,
-  "apps/web/src/components/admin/AdminMenuTab.tsx": 936,
-  "apps/api/src/modules/guest/guest.repository.ts": 817,
-  "apps/web/src/components/admin/AdminModifiersTab.tsx": 803,
-  "apps/web/src/components/admin/AdminTablesTab.tsx": 772,
-  "apps/api/src/modules/staff/staff.service.ts": 620,
-  "packages/shared/src/staff.ts": 550,
-  "packages/shared/src/admin.ts": 536,
-  "apps/api/src/modules/guest/guest.service.ts": 509,
-};
+export const LEGACY_FILE_LINE_RATCHET = {};
 
 /**
- * Temporary ratchet allowlist for existing cross-module auth reuse.
- * TODO: Extract shared auth guard & StaffAppError to apps/api/src/lib/auth.ts and clear this map.
+ * Legacy cross-module allowlist (cleared in SPEC-006; zero exceptions allowed).
+ * Shared auth/error helpers live in apps/api/src/lib/ or packages/shared/.
  */
-const LEGACY_CROSS_MODULE_ALLOWLIST = new Set([
-  "apps/api/src/modules/admin/admin.routes.ts -> apps/api/src/modules/staff/staff.auth.js",
-  "apps/api/src/modules/admin/admin.routes.ts -> apps/api/src/modules/staff/staff.service.js",
-]);
+export const LEGACY_CROSS_MODULE_ALLOWLIST = new Set();
 
 const IMPORT_REGEX =
   /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|(?:^|\W)import\(\s*["']([^"']+)["']\s*\)/g;

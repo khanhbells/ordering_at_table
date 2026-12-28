@@ -9,31 +9,9 @@ import {
   type StaffTableStatusCard,
   type TableSessionStatus,
 } from "@ordering-at-table/shared";
-import { type StatusBadgeStyle, extractQrTokenFromPath } from "./guestView.js";
+import type { StatusBadgeStyle } from "./guestView.js";
 
-export type AppRoute =
-  | { kind: "home" }
-  | { kind: "guest"; qrToken: string }
-  | { kind: "staff_login" }
-  | { kind: "staff_board" }
-  | { kind: "admin" };
-
-export function parseAppRoute(pathname: string): AppRoute {
-  if (/^\/admin\/?$/.test(pathname)) {
-    return { kind: "admin" };
-  }
-  if (/^\/staff\/login\/?$/.test(pathname)) {
-    return { kind: "staff_login" };
-  }
-  if (/^\/staff\/?$/.test(pathname)) {
-    return { kind: "staff_board" };
-  }
-  const qrToken = extractQrTokenFromPath(pathname);
-  if (qrToken) {
-    return { kind: "guest", qrToken };
-  }
-  return { kind: "home" };
-}
+export { type AppRoute, parseAppRoute } from "./routing.js";
 
 export const QUICK_CANCEL_REASON_CHIPS = [
   "Hết nguyên liệu",

@@ -1,6 +1,5 @@
 import type {
   AdminApiErrorCode,
-  AdminApiErrorResponse,
   AdminAreaResponse,
   AdminCategoryResponse,
   AdminDeleteResponse,
@@ -27,8 +26,7 @@ import type {
   UpdateStoreSettingsBody,
   UpdateTableBody,
 } from "@ordering-at-table/shared";
-
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
+import { requestJsonCore } from "./httpClient.js";
 
 export class AdminApiClientError extends Error {
   readonly status: number;
@@ -49,7 +47,7 @@ export class AdminApiClientError extends Error {
   }
 }
 
-async function requestAdminJson<T>(
+function requestAdminJson<T>(
   path: string,
   options: {
     token: string;
@@ -57,35 +55,13 @@ async function requestAdminJson<T>(
     body?: unknown;
   },
 ): Promise<T> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${options.token}`,
-  };
-  if (options.body !== undefined) {
-    headers["Content-Type"] = "application/json";
-  }
-
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    method: options.method ?? "GET",
-    headers,
-    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  return requestJsonCore<T, AdminApiErrorCode>(path, {
+    ...options,
+    defaultErrorCode: "INTERNAL_ERROR",
+    fallbackMessage: (status) => `Yêu cầu quản trị thất bại (HTTP ${status})`,
+    createError: ({ status, code, message, details }) =>
+      new AdminApiClientError(status, code, message, details),
   });
-
-  if (!response.ok) {
-    let payload: AdminApiErrorResponse | null = null;
-    try {
-      payload = (await response.json()) as AdminApiErrorResponse;
-    } catch {
-      payload = null;
-    }
-    throw new AdminApiClientError(
-      response.status,
-      payload?.error?.code ?? "INTERNAL_ERROR",
-      payload?.error?.message ?? `Yêu cầu quản trị thất bại (HTTP ${response.status})`,
-      payload?.error?.details,
-    );
-  }
-
-  return (await response.json()) as T;
 }
 
 export function fetchAdminMenu(token: string): Promise<AdminMenuResponse> {

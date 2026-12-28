@@ -1,5 +1,4 @@
 import {
-  type StaffApiErrorResponse,
   cancelSessionBodySchema,
   checkoutSessionBodySchema,
   menuItemIdParamsSchema,
@@ -15,39 +14,10 @@ import {
   updateOrderItemStatusBodySchema,
   updateOrderStatusBodySchema,
 } from "@ordering-at-table/shared";
-import type { FastifyInstance, FastifyReply } from "fastify";
-import { ZodError } from "zod";
-import { createStaffAuthGuard, getAuthenticatedStaffUser } from "./staff.auth.js";
-import { StaffAppError, type StaffService } from "./staff.service.js";
-
-function handleStaffRouteError(reply: FastifyReply, error: unknown): FastifyReply {
-  if (error instanceof ZodError) {
-    const payload: StaffApiErrorResponse = {
-      error: {
-        code: "VALIDATION_ERROR",
-        message: "Dữ liệu đầu vào không hợp lệ.",
-        details: { issues: error.issues },
-      },
-    };
-    return reply.code(400).send(payload);
-  }
-
-  if (error instanceof StaffAppError) {
-    if (error.retryAfterSeconds !== undefined) {
-      reply.header("Retry-After", String(error.retryAfterSeconds));
-    }
-    const payload: StaffApiErrorResponse = {
-      error: {
-        code: error.code,
-        message: error.message,
-        ...(error.details ? { details: error.details } : {}),
-      },
-    };
-    return reply.code(error.statusCode).send(payload);
-  }
-
-  throw error;
-}
+import type { FastifyInstance } from "fastify";
+import { createStaffAuthGuard, getAuthenticatedStaffUser } from "../../lib/authGuard.js";
+import { sendRouteError } from "../../lib/httpError.js";
+import type { StaffService } from "./staff.service.js";
 
 export function registerStaffRoutes(app: FastifyInstance, staffService: StaffService): void {
   const requireStaffAuth = createStaffAuthGuard(staffService);
@@ -58,7 +28,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
       const result = await staffService.login(body, request.ip);
       return reply.code(200).send(result);
     } catch (error) {
-      return handleStaffRouteError(reply, error);
+      return sendRouteError(reply, error);
     }
   });
 
@@ -67,7 +37,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
       try {
         await requireStaffAuth(request, reply);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -76,7 +46,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const user = getAuthenticatedStaffUser(request);
         return reply.code(200).send({ user });
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -87,7 +57,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const result = await staffService.getBoard(user.storeId, query.includeHistory);
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -99,7 +69,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const result = await staffService.updateOrderStatus(user, params.orderId, body);
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -111,7 +81,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const result = await staffService.updateOrderItemStatus(user, params.itemId, body);
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -122,7 +92,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const result = await staffService.resolveServiceRequest(user, params.requestId);
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -132,7 +102,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const result = await staffService.getMenuAvailability(user.storeId);
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -148,7 +118,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         );
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -166,7 +136,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
           );
           return reply.code(200).send(result);
         } catch (error) {
-          return handleStaffRouteError(reply, error);
+          return sendRouteError(reply, error);
         }
       },
     );
@@ -178,7 +148,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const result = await staffService.getSessionBill(user.storeId, params.sessionId);
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -190,7 +160,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const result = await staffService.checkoutSession(user, params.sessionId, body);
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -202,7 +172,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const result = await staffService.transferSessionTable(user, params.sessionId, body);
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
 
@@ -214,7 +184,7 @@ export function registerStaffRoutes(app: FastifyInstance, staffService: StaffSer
         const result = await staffService.cancelSession(user, params.sessionId, body);
         return reply.code(200).send(result);
       } catch (error) {
-        return handleStaffRouteError(reply, error);
+        return sendRouteError(reply, error);
       }
     });
   });

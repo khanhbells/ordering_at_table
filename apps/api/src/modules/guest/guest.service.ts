@@ -9,41 +9,32 @@ import {
   type GuestStoreInfo,
   type GuestTableInfo,
   type GuestTableSessionInfo,
-  type ModifierSnapshotItem,
   type OpenTableSessionBody,
   type OpenTableSessionResponse,
   type OrderStatus,
   type PaymentMethod,
   type RequestBillBody,
   type RequestBillResponse,
-  type UnavailableOrderItemDetail,
   calculateSessionSubtotalAmount,
   evaluateGeofence,
-  validateModifierGroupSelections,
 } from "@ordering-at-table/shared";
+import { HttpAppError } from "../../lib/httpError.js";
+import { buildPreparedOrderItems, normalizeOptionalText } from "./guest.orderBuilder.js";
 import type {
-  CreateOrderItemRecordInput,
   GuestRepository,
+  GuestSessionContext,
   GuestSessionRecord,
   StoreGeofenceConfig,
 } from "./guest.repository.js";
 
-export class GuestAppError extends Error {
-  readonly statusCode: number;
-  readonly code: GuestApiErrorCode;
-  readonly details?: Record<string, unknown>;
-
+export class GuestAppError extends HttpAppError<GuestApiErrorCode> {
   constructor(
     statusCode: number,
     code: GuestApiErrorCode,
     message: string,
     details?: Record<string, unknown>,
   ) {
-    super(message);
-    this.name = "GuestAppError";
-    this.statusCode = statusCode;
-    this.code = code;
-    this.details = details;
+    super(statusCode, code, message, details ? { details } : undefined);
   }
 }
 
@@ -79,11 +70,6 @@ function toPublicSession(session: GuestSessionRecord): GuestTableSessionInfo {
   };
 }
 
-function normalizeOptionalText(value: string | null | undefined): string | null {
-  const trimmed = value?.trim();
-  return trimmed && trimmed.length > 0 ? trimmed : null;
-}
-
 function buildRequestBillNote(
   preferredMethod: PaymentMethod | undefined,
   note: string | undefined,
@@ -99,19 +85,6 @@ function buildRequestBillNote(
     return `${methodLabel} · ${cleanNote}`;
   }
   return methodLabel ?? cleanNote;
-}
-
-function appendUniqueUnavailableItem(
-  list: UnavailableOrderItemDetail[],
-  seenKeys: Set<string>,
-  detail: UnavailableOrderItemDetail,
-): void {
-  const key = `${detail.type}:${detail.menuItemId}:${detail.modifierOptionId ?? ""}`;
-  if (seenKeys.has(key)) {
-    return;
-  }
-  seenKeys.add(key);
-  list.push(detail);
 }
 
 function checkGeofenceOrThrow(
@@ -161,17 +134,50 @@ function checkGeofenceOrThrow(
     );
   }
 
-  if (geofence.requiresPin) {
-    if (!existingSessionPin || input.sessionPin !== existingSessionPin) {
-      throw new GuestAppError(
-        403,
-        "GEOFENCE_PIN_REQUIRED",
-        "Không lấy được GPS. Vui lòng nhập mã PIN bàn do nhân viên cung cấp.",
-      );
-    }
+  if (geofence.requiresPin && (!existingSessionPin || input.sessionPin !== existingSessionPin)) {
+    throw new GuestAppError(
+      403,
+      "GEOFENCE_PIN_REQUIRED",
+      "Không lấy được GPS. Vui lòng nhập mã PIN bàn do nhân viên cung cấp.",
+    );
   }
 
   return geofence;
+}
+
+async function requireActiveSessionContext(
+  repository: GuestRepository,
+  sessionId: string,
+): Promise<GuestSessionContext> {
+  const context = await repository.findSessionContextById(sessionId);
+  if (!context) {
+    throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
+  }
+
+  if (!context.table.isActive) {
+    throw new GuestAppError(404, "TABLE_NOT_FOUND", "Bàn hiện đang tạm ngưng phục vụ.");
+  }
+
+  if (context.session.status !== "OPEN" && context.session.status !== "BILL_REQUESTED") {
+    throw new GuestAppError(
+      409,
+      "SESSION_CLOSED",
+      "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
+    );
+  }
+
+  return context;
+}
+
+function throwSessionTransactionFailure(reason: "SESSION_NOT_FOUND" | "SESSION_CLOSED"): never {
+  if (reason === "SESSION_NOT_FOUND") {
+    throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
+  }
+  throw new GuestAppError(
+    409,
+    "SESSION_CLOSED",
+    "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
+  );
 }
 
 export function createGuestService(repository: GuestRepository) {
@@ -254,23 +260,7 @@ export function createGuestService(repository: GuestRepository) {
     },
 
     async callStaff(sessionId: string, input: CallStaffBody): Promise<CallStaffResponse> {
-      const context = await repository.findSessionContextById(sessionId);
-      if (!context) {
-        throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
-      }
-
-      if (!context.table.isActive) {
-        throw new GuestAppError(404, "TABLE_NOT_FOUND", "Bàn hiện đang tạm ngưng phục vụ.");
-      }
-
-      if (context.session.status !== "OPEN" && context.session.status !== "BILL_REQUESTED") {
-        throw new GuestAppError(
-          409,
-          "SESSION_CLOSED",
-          "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
-        );
-      }
-
+      const context = await requireActiveSessionContext(repository, sessionId);
       const geofence = checkGeofenceOrThrow(context.store, input, context.session.sessionPin);
 
       const { created, request } = await repository.createOrGetOpenCallStaffRequest({
@@ -288,23 +278,7 @@ export function createGuestService(repository: GuestRepository) {
     },
 
     async requestBill(sessionId: string, input: RequestBillBody): Promise<RequestBillResponse> {
-      const context = await repository.findSessionContextById(sessionId);
-      if (!context) {
-        throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
-      }
-
-      if (!context.table.isActive) {
-        throw new GuestAppError(404, "TABLE_NOT_FOUND", "Bàn hiện đang tạm ngưng phục vụ.");
-      }
-
-      if (context.session.status !== "OPEN" && context.session.status !== "BILL_REQUESTED") {
-        throw new GuestAppError(
-          409,
-          "SESSION_CLOSED",
-          "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
-        );
-      }
-
+      const context = await requireActiveSessionContext(repository, sessionId);
       const geofence = checkGeofenceOrThrow(context.store, input, context.session.sessionPin);
 
       const txResult = await repository.requestBillInTransaction({
@@ -314,14 +288,7 @@ export function createGuestService(repository: GuestRepository) {
       });
 
       if (!txResult.ok) {
-        if (txResult.reason === "SESSION_NOT_FOUND") {
-          throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
-        }
-        throw new GuestAppError(
-          409,
-          "SESSION_CLOSED",
-          "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
-        );
+        throwSessionTransactionFailure(txResult.reason);
       }
 
       return {
@@ -337,23 +304,7 @@ export function createGuestService(repository: GuestRepository) {
       sessionId: string,
       input: CreateGuestOrderBody,
     ): Promise<CreateGuestOrderResponse> {
-      const context = await repository.findSessionContextById(sessionId);
-      if (!context) {
-        throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
-      }
-
-      if (!context.table.isActive) {
-        throw new GuestAppError(404, "TABLE_NOT_FOUND", "Bàn hiện đang tạm ngưng phục vụ.");
-      }
-
-      if (context.session.status !== "OPEN" && context.session.status !== "BILL_REQUESTED") {
-        throw new GuestAppError(
-          409,
-          "SESSION_CLOSED",
-          "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
-        );
-      }
-
+      const context = await requireActiveSessionContext(repository, sessionId);
       const geofence = checkGeofenceOrThrow(context.store, input, context.session.sessionPin);
 
       const uniqueMenuItemIds = Array.from(new Set(input.items.map((item) => item.menuItemId)));
@@ -361,109 +312,22 @@ export function createGuestService(repository: GuestRepository) {
         context.store.id,
         uniqueMenuItemIds,
       );
-      const dbItemMap = new Map(dbItems.map((item) => [item.id, item]));
 
-      const unavailableItems: UnavailableOrderItemDetail[] = [];
-      const seenUnavailableKeys = new Set<string>();
-      const preparedItems: CreateOrderItemRecordInput[] = [];
-
-      for (const itemInput of input.items) {
-        const dbItem = dbItemMap.get(itemInput.menuItemId);
-        if (!dbItem) {
-          appendUniqueUnavailableItem(unavailableItems, seenUnavailableKeys, {
-            type: "MENU_ITEM",
-            menuItemId: itemInput.menuItemId,
-            itemName: null,
-            reason: "NOT_FOUND",
-          });
-          continue;
+      const preparedResult = buildPreparedOrderItems(input.items, dbItems);
+      if (!preparedResult.ok) {
+        if (preparedResult.code === "INVALID_MODIFIER_SELECTION") {
+          throw new GuestAppError(
+            400,
+            "INVALID_MODIFIER_SELECTION",
+            preparedResult.message,
+            preparedResult.details,
+          );
         }
-
-        if (!dbItem.isActive || !dbItem.categoryIsActive) {
-          appendUniqueUnavailableItem(unavailableItems, seenUnavailableKeys, {
-            type: "MENU_ITEM",
-            menuItemId: dbItem.id,
-            itemName: dbItem.name,
-            reason: "INACTIVE",
-          });
-          continue;
-        }
-
-        if (!dbItem.isAvailable) {
-          appendUniqueUnavailableItem(unavailableItems, seenUnavailableKeys, {
-            type: "MENU_ITEM",
-            menuItemId: dbItem.id,
-            itemName: dbItem.name,
-            reason: "OUT_OF_STOCK",
-          });
-          continue;
-        }
-
-        const selectionResult = validateModifierGroupSelections(
-          dbItem.modifierGroups,
-          itemInput.modifierOptionIds,
-        );
-        if (!selectionResult.valid) {
-          throw new GuestAppError(400, "INVALID_MODIFIER_SELECTION", selectionResult.message, {
-            menuItemId: dbItem.id,
-            itemName: dbItem.name,
-            ...(selectionResult.groupId ? { groupId: selectionResult.groupId } : {}),
-            ...(selectionResult.groupName ? { groupName: selectionResult.groupName } : {}),
-            ...(selectionResult.optionId ? { optionId: selectionResult.optionId } : {}),
-          });
-        }
-
-        let hasUnavailableOption = false;
-        for (const { option } of selectionResult.selectedOptions) {
-          if (!option.isAvailable) {
-            hasUnavailableOption = true;
-            appendUniqueUnavailableItem(unavailableItems, seenUnavailableKeys, {
-              type: "MODIFIER_OPTION",
-              menuItemId: dbItem.id,
-              itemName: dbItem.name,
-              modifierOptionId: option.id,
-              optionName: option.name,
-              reason: "OUT_OF_STOCK",
-            });
-          }
-        }
-
-        if (hasUnavailableOption) {
-          continue;
-        }
-
-        const modifiersSnapshot: ModifierSnapshotItem[] = selectionResult.selectedOptions.map(
-          ({ group, option }) => ({
-            group: group.name,
-            option: option.name,
-            price_delta: option.priceDelta,
-          }),
-        );
-        const modifiersPriceTotal = selectionResult.selectedOptions.reduce(
-          (sum, { option }) => sum + option.priceDelta,
-          0,
-        );
-        const unitPriceSnapshot = dbItem.basePrice;
-        const lineTotal = (unitPriceSnapshot + modifiersPriceTotal) * itemInput.quantity;
-
-        preparedItems.push({
-          menuItemId: dbItem.id,
-          itemNameSnapshot: dbItem.name,
-          unitPriceSnapshot,
-          modifiersPriceTotal,
-          modifiersSnapshot,
-          quantity: itemInput.quantity,
-          lineTotal,
-          note: normalizeOptionalText(itemInput.note),
-        });
-      }
-
-      if (unavailableItems.length > 0) {
         throw new GuestAppError(
           409,
           "ITEM_UNAVAILABLE",
           "Một số món hoặc tùy chọn trong giỏ hiện đã hết hoặc ngừng phục vụ.",
-          { unavailableItems },
+          { unavailableItems: preparedResult.unavailableItems },
         );
       }
 
@@ -482,18 +346,11 @@ export function createGuestService(repository: GuestRepository) {
         gpsAccuracyM: input.accuracyMeters ?? null,
         note: normalizeOptionalText(input.note),
         confirmedAt,
-        items: preparedItems,
+        items: preparedResult.items,
       });
 
       if (!txResult.ok) {
-        if (txResult.reason === "SESSION_NOT_FOUND") {
-          throw new GuestAppError(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên bàn.");
-        }
-        throw new GuestAppError(
-          409,
-          "SESSION_CLOSED",
-          "Phiên bàn đã kết thúc. Vui lòng quét lại mã QR tại bàn.",
-        );
+        throwSessionTransactionFailure(txResult.reason);
       }
 
       return {

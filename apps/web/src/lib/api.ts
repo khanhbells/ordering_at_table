@@ -4,15 +4,13 @@ import type {
   CreateGuestOrderBody,
   CreateGuestOrderResponse,
   GuestApiErrorCode,
-  GuestApiErrorResponse,
   GuestMenuResponse,
   OpenTableSessionBody,
   OpenTableSessionResponse,
   RequestBillBody,
   RequestBillResponse,
 } from "@ordering-at-table/shared";
-
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
+import { requestJsonCore } from "./httpClient.js";
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -33,29 +31,17 @@ export class ApiClientError extends Error {
   }
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...init?.headers,
-    },
+function requestJson<T>(
+  path: string,
+  options: { method?: string; body?: unknown } = {},
+): Promise<T> {
+  return requestJsonCore<T, GuestApiErrorCode>(path, {
+    method: options.method,
+    body: options.body,
+    defaultErrorCode: "INTERNAL_ERROR",
+    createError: ({ status, code, message, details }) =>
+      new ApiClientError(status, code, message, details),
   });
-
-  if (!response.ok) {
-    let payload: GuestApiErrorResponse | null = null;
-    try {
-      payload = (await response.json()) as GuestApiErrorResponse;
-    } catch {
-      payload = null;
-    }
-
-    const code = payload?.error?.code ?? "INTERNAL_ERROR";
-    const message = payload?.error?.message ?? `Yêu cầu thất bại (HTTP ${response.status})`;
-    throw new ApiClientError(response.status, code, message, payload?.error?.details);
-  }
-
-  return (await response.json()) as T;
 }
 
 export function openTableSession(
@@ -66,7 +52,7 @@ export function openTableSession(
     `/api/public/tables/${encodeURIComponent(qrToken)}/session`,
     {
       method: "POST",
-      body: JSON.stringify(body),
+      body,
     },
   );
 }
@@ -85,7 +71,7 @@ export function requestCallStaff(
     `/api/public/sessions/${encodeURIComponent(sessionId)}/call-staff`,
     {
       method: "POST",
-      body: JSON.stringify(body),
+      body,
     },
   );
 }
@@ -98,7 +84,7 @@ export function submitGuestOrder(
     `/api/public/sessions/${encodeURIComponent(sessionId)}/orders`,
     {
       method: "POST",
-      body: JSON.stringify(body),
+      body,
     },
   );
 }
@@ -111,7 +97,7 @@ export function requestGuestBill(
     `/api/public/sessions/${encodeURIComponent(sessionId)}/request-bill`,
     {
       method: "POST",
-      body: JSON.stringify(body),
+      body,
     },
   );
 }

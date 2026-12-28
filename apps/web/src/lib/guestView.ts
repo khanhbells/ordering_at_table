@@ -9,21 +9,7 @@ import {
 } from "@ordering-at-table/shared";
 import { formatVnd } from "./currency.js";
 
-/**
- * Extracts the QR token from a guest table URL path such as "/t/qr-b01-demo".
- */
-export function extractQrTokenFromPath(pathname: string): string | null {
-  const match = pathname.match(/^\/t\/([^/]+)\/?$/);
-  if (!match?.[1]) {
-    return null;
-  }
-  try {
-    const decoded = decodeURIComponent(match[1]).trim();
-    return decoded.length > 0 ? decoded : null;
-  } catch {
-    return null;
-  }
-}
+export { extractQrTokenFromPath } from "./routing.js";
 
 export function getModifierRuleLabel(group: GuestModifierGroup): string {
   const requirement = group.isRequired ? "Bắt buộc" : "Tùy chọn";

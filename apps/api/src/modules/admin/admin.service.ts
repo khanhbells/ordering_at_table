@@ -28,26 +28,19 @@ import {
   type UpdateTableBody,
   isValidModifierGroupRules,
 } from "@ordering-at-table/shared";
+import { HttpAppError } from "../../lib/httpError.js";
 import type { AdminRepository } from "./admin.repository.js";
 
 const QR_TOKEN_MAX_RETRIES = 3;
 
-export class AdminAppError extends Error {
-  readonly statusCode: number;
-  readonly code: AdminApiErrorCode;
-  readonly details?: Record<string, unknown>;
-
+export class AdminAppError extends HttpAppError<AdminApiErrorCode> {
   constructor(
     statusCode: number,
     code: AdminApiErrorCode,
     message: string,
     details?: Record<string, unknown>,
   ) {
-    super(message);
-    this.name = "AdminAppError";
-    this.statusCode = statusCode;
-    this.code = code;
-    this.details = details;
+    super(statusCode, code, message, details ? { details } : undefined);
   }
 }
 

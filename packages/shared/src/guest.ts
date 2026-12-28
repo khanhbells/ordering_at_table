@@ -308,6 +308,75 @@ export type ModifierSelectionValidationResult =
       optionId?: string;
     };
 
+function collectUniqueOptionIds(
+  selectedOptionIds: readonly string[],
+): { valid: true; uniqueIds: Set<string> } | { valid: false; optionId: string } {
+  const uniqueIds = new Set<string>();
+  for (const optionId of selectedOptionIds) {
+    if (uniqueIds.has(optionId)) {
+      return { valid: false, optionId };
+    }
+    uniqueIds.add(optionId);
+  }
+  return { valid: true, uniqueIds };
+}
+
+function findUnknownOptionId(
+  modifierGroups: readonly GuestModifierGroup[],
+  uniqueIds: ReadonlySet<string>,
+): string | null {
+  const knownOptionIds = new Set<string>();
+  for (const group of modifierGroups) {
+    for (const option of group.options) {
+      knownOptionIds.add(option.id);
+    }
+  }
+  for (const optionId of uniqueIds) {
+    if (!knownOptionIds.has(optionId)) {
+      return optionId;
+    }
+  }
+  return null;
+}
+
+function validateModifierGroupSelection(
+  group: GuestModifierGroup,
+  uniqueIds: ReadonlySet<string>,
+):
+  | { valid: true; matched: GuestModifierOption[] }
+  | { valid: false; message: string; groupId: string; groupName: string } {
+  const matched = group.options.filter((option) => uniqueIds.has(option.id));
+  if (group.selectionType === "SINGLE" && matched.length > 1) {
+    return {
+      valid: false,
+      message: `Nhóm "${group.name}" chỉ được chọn tối đa 1 tùy chọn.`,
+      groupId: group.id,
+      groupName: group.name,
+    };
+  }
+
+  const effectiveMin = Math.max(group.minSelect, group.isRequired ? 1 : 0);
+  if (matched.length < effectiveMin) {
+    return {
+      valid: false,
+      message: `Nhóm "${group.name}" yêu cầu chọn ít nhất ${effectiveMin} tùy chọn.`,
+      groupId: group.id,
+      groupName: group.name,
+    };
+  }
+
+  if (matched.length > group.maxSelect) {
+    return {
+      valid: false,
+      message: `Nhóm "${group.name}" chỉ được chọn tối đa ${group.maxSelect} tùy chọn.`,
+      groupId: group.id,
+      groupName: group.name,
+    };
+  }
+
+  return { valid: true, matched };
+}
+
 /**
  * Validates selected modifierOptionIds against a menu item's modifierGroups rules
  * (unknown IDs, duplicates, SINGLE constraint, isRequired, minSelect, maxSelect).
@@ -317,68 +386,31 @@ export function validateModifierGroupSelections(
   modifierGroups: GuestModifierGroup[],
   selectedOptionIds: readonly string[],
 ): ModifierSelectionValidationResult {
-  const uniqueIds = new Set<string>();
-  for (const optionId of selectedOptionIds) {
-    if (uniqueIds.has(optionId)) {
-      return {
-        valid: false,
-        message: "Tùy chọn bị trùng lặp trong cùng một món.",
-        optionId,
-      };
-    }
-    uniqueIds.add(optionId);
+  const collected = collectUniqueOptionIds(selectedOptionIds);
+  if (!collected.valid) {
+    return {
+      valid: false,
+      message: "Tùy chọn bị trùng lặp trong cùng một món.",
+      optionId: collected.optionId,
+    };
   }
 
-  const knownOptionIds = new Set<string>();
-  for (const group of modifierGroups) {
-    for (const option of group.options) {
-      knownOptionIds.add(option.id);
-    }
-  }
-
-  for (const optionId of uniqueIds) {
-    if (!knownOptionIds.has(optionId)) {
-      return {
-        valid: false,
-        message: "Tùy chọn không thuộc danh sách tùy chọn của món này.",
-        optionId,
-      };
-    }
+  const unknownOptionId = findUnknownOptionId(modifierGroups, collected.uniqueIds);
+  if (unknownOptionId !== null) {
+    return {
+      valid: false,
+      message: "Tùy chọn không thuộc danh sách tùy chọn của món này.",
+      optionId: unknownOptionId,
+    };
   }
 
   const selectedOptions: Array<{ group: GuestModifierGroup; option: GuestModifierOption }> = [];
-
   for (const group of modifierGroups) {
-    const matched = group.options.filter((option) => uniqueIds.has(option.id));
-    if (group.selectionType === "SINGLE" && matched.length > 1) {
-      return {
-        valid: false,
-        message: `Nhóm "${group.name}" chỉ được chọn tối đa 1 tùy chọn.`,
-        groupId: group.id,
-        groupName: group.name,
-      };
+    const groupCheck = validateModifierGroupSelection(group, collected.uniqueIds);
+    if (!groupCheck.valid) {
+      return groupCheck;
     }
-
-    const effectiveMin = Math.max(group.minSelect, group.isRequired ? 1 : 0);
-    if (matched.length < effectiveMin) {
-      return {
-        valid: false,
-        message: `Nhóm "${group.name}" yêu cầu chọn ít nhất ${effectiveMin} tùy chọn.`,
-        groupId: group.id,
-        groupName: group.name,
-      };
-    }
-
-    if (matched.length > group.maxSelect) {
-      return {
-        valid: false,
-        message: `Nhóm "${group.name}" chỉ được chọn tối đa ${group.maxSelect} tùy chọn.`,
-        groupId: group.id,
-        groupName: group.name,
-      };
-    }
-
-    for (const option of matched) {
+    for (const option of groupCheck.matched) {
       selectedOptions.push({ group, option });
     }
   }

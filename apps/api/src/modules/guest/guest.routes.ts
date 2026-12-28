@@ -1,5 +1,4 @@
 import {
-  type GuestApiErrorResponse,
   callStaffBodySchema,
   createGuestOrderBodySchema,
   openTableSessionBodySchema,
@@ -7,35 +6,9 @@ import {
   requestBillBodySchema,
   sessionIdParamsSchema,
 } from "@ordering-at-table/shared";
-import type { FastifyInstance, FastifyReply } from "fastify";
-import { ZodError } from "zod";
-import { GuestAppError, type GuestService } from "./guest.service.js";
-
-function handleRouteError(reply: FastifyReply, error: unknown): FastifyReply {
-  if (error instanceof ZodError) {
-    const payload: GuestApiErrorResponse = {
-      error: {
-        code: "VALIDATION_ERROR",
-        message: "Dữ liệu đầu vào không hợp lệ.",
-        details: { issues: error.issues },
-      },
-    };
-    return reply.code(400).send(payload);
-  }
-
-  if (error instanceof GuestAppError) {
-    const payload: GuestApiErrorResponse = {
-      error: {
-        code: error.code,
-        message: error.message,
-        ...(error.details ? { details: error.details } : {}),
-      },
-    };
-    return reply.code(error.statusCode).send(payload);
-  }
-
-  throw error;
-}
+import type { FastifyInstance } from "fastify";
+import { sendRouteError } from "../../lib/httpError.js";
+import type { GuestService } from "./guest.service.js";
 
 export function registerGuestRoutes(app: FastifyInstance, guestService: GuestService): void {
   app.post("/api/public/tables/:qrToken/session", async (request, reply) => {
@@ -45,7 +18,7 @@ export function registerGuestRoutes(app: FastifyInstance, guestService: GuestSer
       const result = await guestService.openTableSession(params.qrToken, body);
       return reply.code(result.created ? 201 : 200).send(result);
     } catch (error) {
-      return handleRouteError(reply, error);
+      return sendRouteError(reply, error);
     }
   });
 
@@ -55,7 +28,7 @@ export function registerGuestRoutes(app: FastifyInstance, guestService: GuestSer
       const result = await guestService.getGuestMenu(params.qrToken);
       return reply.code(200).send(result);
     } catch (error) {
-      return handleRouteError(reply, error);
+      return sendRouteError(reply, error);
     }
   });
 
@@ -66,7 +39,7 @@ export function registerGuestRoutes(app: FastifyInstance, guestService: GuestSer
       const result = await guestService.callStaff(params.sessionId, body);
       return reply.code(result.created ? 201 : 200).send(result);
     } catch (error) {
-      return handleRouteError(reply, error);
+      return sendRouteError(reply, error);
     }
   });
 
@@ -77,7 +50,7 @@ export function registerGuestRoutes(app: FastifyInstance, guestService: GuestSer
       const result = await guestService.requestBill(params.sessionId, body);
       return reply.code(result.created ? 201 : 200).send(result);
     } catch (error) {
-      return handleRouteError(reply, error);
+      return sendRouteError(reply, error);
     }
   });
 
@@ -88,7 +61,7 @@ export function registerGuestRoutes(app: FastifyInstance, guestService: GuestSer
       const result = await guestService.submitOrder(params.sessionId, body);
       return reply.code(201).send(result);
     } catch (error) {
-      return handleRouteError(reply, error);
+      return sendRouteError(reply, error);
     }
   });
 }

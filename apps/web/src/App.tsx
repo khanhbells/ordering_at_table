@@ -1,10 +1,28 @@
 import type { StaffUserInfo } from "@ordering-at-table/shared";
-import { useCallback, useEffect, useState } from "react";
-import { parseAppRoute } from "./lib/staffView.js";
-import { AdminPage } from "./pages/AdminPage.js";
-import { GuestTablePage } from "./pages/GuestTablePage.js";
-import { StaffBoardPage } from "./pages/StaffBoardPage.js";
-import { StaffLoginPage } from "./pages/StaffLoginPage.js";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { parseAppRoute } from "./lib/routing.js";
+
+const GuestTablePage = lazy(() =>
+  import("./pages/GuestTablePage.js").then((module) => ({ default: module.GuestTablePage })),
+);
+const AdminPage = lazy(() =>
+  import("./pages/AdminPage.js").then((module) => ({ default: module.AdminPage })),
+);
+const StaffBoardPage = lazy(() =>
+  import("./pages/StaffBoardPage.js").then((module) => ({ default: module.StaffBoardPage })),
+);
+const StaffLoginPage = lazy(() =>
+  import("./pages/StaffLoginPage.js").then((module) => ({ default: module.StaffLoginPage })),
+);
+
+function RouteLoadingFallback() {
+  return (
+    <main className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center gap-3 px-6 text-center">
+      <div className="h-9 w-9 animate-spin rounded-full border-4 border-amber-200 border-t-amber-600" />
+      <p className="text-sm font-medium text-stone-600">Đang tải màn hình...</p>
+    </main>
+  );
+}
 
 const DEMO_TABLES = [
   { token: "qr-b01-demo", label: "Bàn 01 (Tầng 1)" },
@@ -30,6 +48,41 @@ export function App() {
     setPathname(targetPath);
   }, []);
 
+  const handleLoginSuccess = useCallback(
+    (user: StaffUserInfo) => {
+      setStaffUser(user);
+      navigateToPath("/staff");
+    },
+    [navigateToPath],
+  );
+
+  const handleRequireLogin = useCallback(() => {
+    setStaffUser(null);
+    navigateToPath("/staff/login");
+  }, [navigateToPath]);
+
+  const handleNavigateHome = useCallback(() => {
+    navigateToPath("/");
+  }, [navigateToPath]);
+
+  const handleNavigateAdmin = useCallback(() => {
+    navigateToPath("/admin");
+  }, [navigateToPath]);
+
+  const handleNavigateStaff = useCallback(
+    (notice?: string) => {
+      if (notice) {
+        setStaffNotice(notice);
+      }
+      navigateToPath("/staff");
+    },
+    [navigateToPath],
+  );
+
+  const handleConsumeInitialNotice = useCallback(() => {
+    setStaffNotice(null);
+  }, []);
+
   const navigateToTable = (qrToken: string) => {
     const trimmed = qrToken.trim();
     if (!trimmed) {
@@ -41,52 +94,45 @@ export function App() {
   const route = parseAppRoute(pathname);
 
   if (route.kind === "guest") {
-    return <GuestTablePage qrToken={route.qrToken} />;
+    return (
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <GuestTablePage key={route.qrToken} qrToken={route.qrToken} />
+      </Suspense>
+    );
   }
 
   if (route.kind === "staff_login") {
     return (
-      <StaffLoginPage
-        onLoginSuccess={(user) => {
-          setStaffUser(user);
-          navigateToPath("/staff");
-        }}
-        onNavigateHome={() => navigateToPath("/")}
-      />
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <StaffLoginPage onLoginSuccess={handleLoginSuccess} onNavigateHome={handleNavigateHome} />
+      </Suspense>
     );
   }
 
   if (route.kind === "admin") {
     return (
-      <AdminPage
-        initialUser={staffUser}
-        onRequireLogin={() => {
-          setStaffUser(null);
-          navigateToPath("/staff/login");
-        }}
-        onNavigateStaff={(notice) => {
-          if (notice) {
-            setStaffNotice(notice);
-          }
-          navigateToPath("/staff");
-        }}
-      />
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <AdminPage
+          initialUser={staffUser}
+          onRequireLogin={handleRequireLogin}
+          onNavigateStaff={handleNavigateStaff}
+        />
+      </Suspense>
     );
   }
 
   if (route.kind === "staff_board") {
     return (
-      <StaffBoardPage
-        initialUser={staffUser}
-        initialNotice={staffNotice}
-        onConsumeInitialNotice={() => setStaffNotice(null)}
-        onRequireLogin={() => {
-          setStaffUser(null);
-          navigateToPath("/staff/login");
-        }}
-        onNavigateAdmin={() => navigateToPath("/admin")}
-        onNavigateHome={() => navigateToPath("/")}
-      />
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <StaffBoardPage
+          initialUser={staffUser}
+          initialNotice={staffNotice}
+          onConsumeInitialNotice={handleConsumeInitialNotice}
+          onRequireLogin={handleRequireLogin}
+          onNavigateAdmin={handleNavigateAdmin}
+          onNavigateHome={handleNavigateHome}
+        />
+      </Suspense>
     );
   }
 
