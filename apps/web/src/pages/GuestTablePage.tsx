@@ -15,6 +15,7 @@ import {
   type UnavailableOrderItemDetail,
   calculateBillBreakdown,
   calculateSessionSubtotalAmount,
+  validateSafeHttpUrl,
 } from "@ordering-at-table/shared";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ModalDialog } from "../components/ModalDialog.js";
@@ -114,6 +115,22 @@ function computeDraftItemTotal(
     }
   }
   return (item.basePrice + modifiersTotal) * quantity;
+}
+
+function GuestMenuItemThumbnail({ imageUrl, name }: { imageUrl: string | null; name: string }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  if (!imageUrl || !validateSafeHttpUrl(imageUrl) || failedUrl === imageUrl) {
+    return null;
+  }
+  return (
+    <img
+      src={imageUrl}
+      alt={name}
+      loading="lazy"
+      onError={() => setFailedUrl(imageUrl)}
+      className="h-16 w-16 shrink-0 rounded-xl border border-stone-200 object-cover"
+    />
+  );
 }
 
 export function GuestTablePage({ qrToken }: GuestTablePageProps) {
@@ -925,12 +942,13 @@ export function GuestTablePage({ qrToken }: GuestTablePageProps) {
                         key={item.id}
                         type="button"
                         onClick={() => openItemModal(item)}
-                        className={`flex w-full items-start justify-between gap-4 rounded-2xl border p-4 text-left transition ${
+                        className={`flex w-full items-start justify-between gap-3 rounded-2xl border p-4 text-left transition ${
                           item.isAvailable
                             ? "border-stone-200 bg-white hover:border-amber-300"
                             : "border-stone-200 bg-stone-100/70 opacity-75"
                         }`}
                       >
+                        <GuestMenuItemThumbnail imageUrl={item.imageUrl} name={item.name} />
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <h3 className="text-sm font-semibold text-stone-900">{item.name}</h3>

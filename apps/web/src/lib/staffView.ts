@@ -15,9 +15,13 @@ export type AppRoute =
   | { kind: "home" }
   | { kind: "guest"; qrToken: string }
   | { kind: "staff_login" }
-  | { kind: "staff_board" };
+  | { kind: "staff_board" }
+  | { kind: "admin" };
 
 export function parseAppRoute(pathname: string): AppRoute {
+  if (/^\/admin\/?$/.test(pathname)) {
+    return { kind: "admin" };
+  }
   if (/^\/staff\/login\/?$/.test(pathname)) {
     return { kind: "staff_login" };
   }

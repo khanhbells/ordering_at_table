@@ -1,6 +1,7 @@
 import { buildApp } from "./app.js";
 import { createDatabaseClient } from "./db/client.js";
 import { loadLocalEnvFile, parseServerEnv } from "./lib/serverEnv.js";
+import { createPgAdminRepository } from "./modules/admin/admin.repository.js";
 import { createPgGuestRepository } from "./modules/guest/guest.repository.js";
 import { createPgStaffRepository } from "./modules/staff/staff.repository.js";
 
@@ -11,6 +12,7 @@ async function start(): Promise<void> {
   const app = buildApp({
     guestRepository: createPgGuestRepository(db),
     staffRepository: createPgStaffRepository(db),
+    adminRepository: createPgAdminRepository(db),
     jwtSecret: env.JWT_SECRET,
   });
 

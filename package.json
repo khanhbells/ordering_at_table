@@ -11,7 +11,7 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "typecheck": "pnpm -r typecheck",
-    "arch:check": "node scripts/check-arch.mjs",
+    "arch:check": "node scripts/check-arch.mjs && node --test scripts/check-arch.test.mjs",
     "test": "pnpm -r test",
     "build": "pnpm -r build",
     "check:all": "pnpm lint && pnpm typecheck && pnpm arch:check && pnpm test && pnpm build"

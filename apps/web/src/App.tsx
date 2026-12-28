@@ -1,6 +1,7 @@
 import type { StaffUserInfo } from "@ordering-at-table/shared";
 import { useCallback, useEffect, useState } from "react";
 import { parseAppRoute } from "./lib/staffView.js";
+import { AdminPage } from "./pages/AdminPage.js";
 import { GuestTablePage } from "./pages/GuestTablePage.js";
 import { StaffBoardPage } from "./pages/StaffBoardPage.js";
 import { StaffLoginPage } from "./pages/StaffLoginPage.js";
@@ -16,6 +17,7 @@ export function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const [tokenInput, setTokenInput] = useState("");
   const [staffUser, setStaffUser] = useState<StaffUserInfo | null>(null);
+  const [staffNotice, setStaffNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const handlePopState = () => setPathname(window.location.pathname);
@@ -54,14 +56,35 @@ export function App() {
     );
   }
 
-  if (route.kind === "staff_board") {
+  if (route.kind === "admin") {
     return (
-      <StaffBoardPage
+      <AdminPage
         initialUser={staffUser}
         onRequireLogin={() => {
           setStaffUser(null);
           navigateToPath("/staff/login");
         }}
+        onNavigateStaff={(notice) => {
+          if (notice) {
+            setStaffNotice(notice);
+          }
+          navigateToPath("/staff");
+        }}
+      />
+    );
+  }
+
+  if (route.kind === "staff_board") {
+    return (
+      <StaffBoardPage
+        initialUser={staffUser}
+        initialNotice={staffNotice}
+        onConsumeInitialNotice={() => setStaffNotice(null)}
+        onRequireLogin={() => {
+          setStaffUser(null);
+          navigateToPath("/staff/login");
+        }}
+        onNavigateAdmin={() => navigateToPath("/admin")}
         onNavigateHome={() => navigateToPath("/")}
       />
     );

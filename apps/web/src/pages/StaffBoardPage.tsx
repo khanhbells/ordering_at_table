@@ -54,7 +54,10 @@ type StaffTabKey = "orders" | "requests" | "tables" | "availability";
 
 interface StaffBoardPageProps {
   initialUser?: StaffUserInfo | null;
+  initialNotice?: string | null;
+  onConsumeInitialNotice?: () => void;
   onRequireLogin: () => void;
+  onNavigateAdmin?: () => void;
   onNavigateHome: () => void;
 }
 
@@ -130,7 +133,10 @@ function getItemTargetClass(target: OrderItemStatus): string {
 
 export function StaffBoardPage({
   initialUser = null,
+  initialNotice = null,
+  onConsumeInitialNotice,
   onRequireLogin,
+  onNavigateAdmin,
   onNavigateHome,
 }: StaffBoardPageProps) {
   const [token] = useState<string | null>(() => getStoredStaffToken());
@@ -145,7 +151,14 @@ export function StaffBoardPage({
   const [refreshing, setRefreshing] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
-  const [boardNotice, setBoardNotice] = useState<string | null>(null);
+  const [boardNotice, setBoardNotice] = useState<string | null>(initialNotice);
+
+  useEffect(() => {
+    if (initialNotice) {
+      setBoardNotice(initialNotice);
+      onConsumeInitialNotice?.();
+    }
+  }, [initialNotice, onConsumeInitialNotice]);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   // Modal triggers store IDs only (G2); form state & inline error (G1) live in each modal component
@@ -588,6 +601,15 @@ export function StaffBoardPage({
             >
               {refreshing ? "Đang làm mới..." : "Làm mới"}
             </button>
+            {currentUser?.role === "ADMIN" && onNavigateAdmin ? (
+              <button
+                type="button"
+                onClick={onNavigateAdmin}
+                className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                Quản trị
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={onNavigateHome}

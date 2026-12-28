@@ -86,13 +86,15 @@ function makeRequest(overrides: Partial<StaffServiceRequestInfo> = {}): StaffSer
 }
 
 describe("parseAppRoute", () => {
-  it("parses home, guest QR, /staff/login, and /staff routes", () => {
+  it("parses home, guest QR, /staff/login, /staff, and /admin routes", () => {
     expect(parseAppRoute("/")).toEqual({ kind: "home" });
     expect(parseAppRoute("/t/qr-b01-demo")).toEqual({ kind: "guest", qrToken: "qr-b01-demo" });
     expect(parseAppRoute("/staff/login")).toEqual({ kind: "staff_login" });
     expect(parseAppRoute("/staff/login/")).toEqual({ kind: "staff_login" });
     expect(parseAppRoute("/staff")).toEqual({ kind: "staff_board" });
     expect(parseAppRoute("/staff/")).toEqual({ kind: "staff_board" });
+    expect(parseAppRoute("/admin")).toEqual({ kind: "admin" });
+    expect(parseAppRoute("/admin/")).toEqual({ kind: "admin" });
   });
 });
 

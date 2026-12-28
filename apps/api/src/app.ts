@@ -1,6 +1,9 @@
 import { DEFAULT_GEOFENCE_RADIUS_M } from "@ordering-at-table/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { TEST_JWT_SECRET_FALLBACK } from "./lib/serverEnv.js";
+import type { AdminRepository } from "./modules/admin/admin.repository.js";
+import { registerAdminRoutes } from "./modules/admin/admin.routes.js";
+import { createAdminService } from "./modules/admin/admin.service.js";
 import type { GuestRepository } from "./modules/guest/guest.repository.js";
 import { registerGuestRoutes } from "./modules/guest/guest.routes.js";
 import { createGuestService } from "./modules/guest/guest.service.js";
@@ -11,6 +14,8 @@ import { createStaffService } from "./modules/staff/staff.service.js";
 export interface BuildAppOptions {
   guestRepository?: GuestRepository;
   staffRepository?: StaffRepository;
+  adminRepository?: AdminRepository;
+  adminQrTokenGenerator?: () => string;
   jwtSecret?: string;
   corsOrigin?: string;
 }
@@ -55,6 +60,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     registerGuestRoutes(app, guestService);
   }
 
+  let staffService: ReturnType<typeof createStaffService> | null = null;
   if (options.staffRepository) {
     const resolvedSecret =
       options.jwtSecret ??
@@ -65,10 +71,20 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       throw new Error("JWT_SECRET must be provided and at least 32 characters long.");
     }
 
-    const staffService = createStaffService(options.staffRepository, {
+    staffService = createStaffService(options.staffRepository, {
       jwtSecret: resolvedSecret,
     });
     registerStaffRoutes(app, staffService);
+  }
+
+  if (options.adminRepository) {
+    if (!staffService) {
+      throw new Error("staffRepository must be provided when adminRepository is enabled.");
+    }
+    const adminService = createAdminService(options.adminRepository, {
+      generateQrToken: options.adminQrTokenGenerator,
+    });
+    registerAdminRoutes(app, adminService, staffService);
   }
 
   return app;
