@@ -239,7 +239,7 @@ function createInMemoryGuestRepository(overrides?: {
           s.tableId === input.tableId && (s.status === "OPEN" || s.status === "BILL_REQUESTED"),
       );
       if (existing) {
-        return { created: false, session: existing };
+        return { ok: true, created: false, session: existing };
       }
       const createdSession: GuestSessionRecord = {
         id: crypto.randomUUID(),
@@ -251,7 +251,7 @@ function createInMemoryGuestRepository(overrides?: {
         openedAt: new Date().toISOString(),
       };
       sessions.push(createdSession);
-      return { created: true, session: createdSession };
+      return { ok: true, created: true, session: createdSession };
     },
 
     async findActiveCallStaffRequest(tableSessionId: string) {
@@ -1809,5 +1809,56 @@ describe("Guest QR session, menu, and call-staff API", () => {
     });
     expect(overflowLineTotalRes.statusCode).toBe(400);
     expect(overflowLineTotalRes.json<GuestApiErrorResponse>().error.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("SPEC-010 TOCTOU: maps concurrent hard-deleted table to 404 TABLE_NOT_FOUND and hard-deleted menu item to 409 ITEM_UNAVAILABLE", async () => {
+    const sessionId = "90000000-0000-4000-8000-000000000199";
+    const { repository } = createInMemoryGuestRepository({
+      initialSession: { id: sessionId, status: "OPEN" },
+    });
+
+    // Simulate PG 23503 (`table_sessions_table_id_tables_id_fk`) during openOrReuseActiveSession
+    // and PG 23503 (`order_items_menu_item_id_menu_items_id_fk`) during createOrderInTransaction.
+    const racedRepository: GuestRepository = {
+      ...repository,
+      async openOrReuseActiveSession() {
+        return { ok: false, reason: "TABLE_NOT_FOUND" };
+      },
+      async createOrderInTransaction() {
+        return { ok: false, reason: "ITEM_UNAVAILABLE" };
+      },
+    };
+    const app = createTestApp(racedRepository);
+
+    const openRes = await app.inject({
+      method: "POST",
+      url: "/api/public/tables/qr-b01-demo/session",
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+      },
+    });
+    expect(openRes.statusCode).toBe(404);
+    expect(openRes.json<GuestApiErrorResponse>().error.code).toBe("TABLE_NOT_FOUND");
+
+    const orderRes = await app.inject({
+      method: "POST",
+      url: `/api/public/sessions/${sessionId}/orders`,
+      payload: {
+        latitude: 10.776889,
+        longitude: 106.700806,
+        items: [
+          {
+            menuItemId: "50000000-0000-4000-8000-000000000001",
+            modifierOptionIds: ["70000000-0000-4000-8000-000000000009"],
+            quantity: 1,
+          },
+        ],
+      },
+    });
+    expect(orderRes.statusCode).toBe(409);
+    expect(orderRes.json<GuestApiErrorResponse>().error.code).toBe("ITEM_UNAVAILABLE");
+
+    await app.close();
   });
 });

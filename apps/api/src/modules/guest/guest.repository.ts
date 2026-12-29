@@ -12,6 +12,7 @@ export type {
   GuestSessionContext,
   GuestSessionRecord,
   GuestTableContext,
+  OpenOrReuseSessionResult,
   OrderableMenuItemRecord,
   RequestBillTransactionResult,
   StoreGeofenceConfig,

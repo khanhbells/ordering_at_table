@@ -73,9 +73,13 @@ export interface CreateOrderTransactionInput {
   items: CreateOrderItemRecordInput[];
 }
 
+export type OpenOrReuseSessionResult =
+  | { ok: true; created: boolean; session: GuestSessionRecord }
+  | { ok: false; reason: "TABLE_NOT_FOUND" };
+
 export type CreateOrderTransactionResult =
   | { ok: true; order: GuestOrderInfo; session: GuestSessionRecord }
-  | { ok: false; reason: "SESSION_NOT_FOUND" | "SESSION_CLOSED" }
+  | { ok: false; reason: "SESSION_NOT_FOUND" | "SESSION_CLOSED" | "ITEM_UNAVAILABLE" }
   | { ok: false; reason: "TOO_MANY_PENDING_ORDERS"; maxPendingOrders: number };
 
 export type RequestBillTransactionResult =
@@ -94,7 +98,7 @@ export interface GuestRepository {
     storeId: string;
     tableId: string;
     tableCode: string;
-  }): Promise<{ created: boolean; session: GuestSessionRecord }>;
+  }): Promise<OpenOrReuseSessionResult>;
   findActiveCallStaffRequest(tableSessionId: string): Promise<GuestServiceRequestInfo | null>;
   findActiveBillRequest(tableSessionId: string): Promise<GuestServiceRequestInfo | null>;
   getMenuByStoreId(storeId: string): Promise<GuestMenuCategory[]>;

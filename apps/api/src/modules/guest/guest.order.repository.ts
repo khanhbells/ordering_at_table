@@ -31,7 +31,7 @@ import {
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { Database } from "../../db/client.js";
 import { orderItems, orders, tableSessions } from "../../db/schema.js";
-import { isPgUniqueViolation } from "../../lib/pgError.js";
+import { isPgForeignKeyViolation, isPgUniqueViolation } from "../../lib/pgError.js";
 import type {
   CreateOrderTransactionInput,
   CreateOrderTransactionResult,
@@ -203,6 +203,12 @@ export function createGuestOrderRepository(
         try {
           return await db.transaction((tx) => executeCreateOrderTx(tx, input));
         } catch (error) {
+          // TOCTOU race (`SPEC-010`): an admin hard-deleted a menu item between catalog
+          // lookup and `INSERT INTO order_items`. Catch outside `db.transaction` so the
+          // aborted tx rolls back cleanly (never querying an aborted tx) and map to 409.
+          if (isPgForeignKeyViolation(error, "order_items_menu_item_id_menu_items_id_fk")) {
+            return { ok: false, reason: "ITEM_UNAVAILABLE" };
+          }
           if (isPgUniqueViolation(error, "ux_orders_session_order_number") && attempt < 2) {
             continue;
           }

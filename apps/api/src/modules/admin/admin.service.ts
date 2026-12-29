@@ -98,6 +98,31 @@ export function createAdminService(repository: AdminRepository, options: AdminSe
       return { category: result.category };
     },
 
+    /**
+     * Permanently deletes an empty category after verifying zero items remain (active or hidden).
+     */
+    async deleteCategory(storeId: string, categoryId: string): Promise<AdminDeleteResponse> {
+      const result = await repository.deleteCategoryInTransaction(storeId, categoryId);
+      if (!result.ok) {
+        if (result.reason === "NOT_FOUND") {
+          throw new AdminAppError(404, "NOT_FOUND", "Không tìm thấy danh mục.");
+        }
+        // Only include the active/inactive breakdown when the counts are exact; the rare PG 23503
+        // fallback returns (total=1, active=0, inactive=0) without querying an aborted tx.
+        const hasExactBreakdown =
+          result.activeItemsCount + result.inactiveItemsCount === result.totalItemsCount;
+        const message = hasExactBreakdown
+          ? `Không thể xóa danh mục vì vẫn còn ${result.totalItemsCount} món (${result.activeItemsCount} đang hiện, ${result.inactiveItemsCount} đang ẩn). Hãy chuyển hoặc xóa hết món trước.`
+          : "Không thể xóa danh mục vì vẫn còn món ăn thuộc danh mục này. Hãy chuyển hoặc xóa hết món trước.";
+        throw new AdminAppError(409, "CATEGORY_HAS_ITEMS", message, {
+          totalItemsCount: result.totalItemsCount,
+          activeItemsCount: result.activeItemsCount,
+          inactiveItemsCount: result.inactiveItemsCount,
+        });
+      }
+      return { deleted: true, id: categoryId };
+    },
+
     async createMenuItem(
       storeId: string,
       input: CreateMenuItemBody,
@@ -136,6 +161,26 @@ export function createAdminService(repository: AdminRepository, options: AdminSe
         );
       }
       return { item: result.item };
+    },
+
+    /**
+     * Permanently deletes a menu item while keeping historical order snapshots immutable.
+     * Blocks deletion when the item is still in any active (in-flight) order.
+     */
+    async deleteMenuItem(storeId: string, itemId: string): Promise<AdminDeleteResponse> {
+      const result = await repository.deleteMenuItemInTransaction(storeId, itemId);
+      if (!result.ok) {
+        if (result.reason === "NOT_FOUND") {
+          throw new AdminAppError(404, "NOT_FOUND", "Không tìm thấy món ăn.");
+        }
+        throw new AdminAppError(
+          409,
+          "MENU_ITEM_IN_ACTIVE_ORDER",
+          `Không thể xóa món vì đang nằm trong ${result.activeOrdersCount} đơn hàng chưa hoàn tất.`,
+          { activeOrdersCount: result.activeOrdersCount },
+        );
+      }
+      return { deleted: true, id: itemId };
     },
 
     async replaceMenuItemModifierGroups(
@@ -280,6 +325,26 @@ export function createAdminService(repository: AdminRepository, options: AdminSe
       return { area: result.area };
     },
 
+    /**
+     * Permanently deletes an area when no table inside it has an active guest session.
+     * Remaining idle tables are detached to "Khu vực chung" (`areaId = null`).
+     */
+    async deleteArea(storeId: string, areaId: string): Promise<AdminDeleteResponse> {
+      const result = await repository.deleteAreaInTransaction(storeId, areaId);
+      if (!result.ok) {
+        if (result.reason === "NOT_FOUND") {
+          throw new AdminAppError(404, "NOT_FOUND", "Không tìm thấy khu vực.");
+        }
+        throw new AdminAppError(
+          409,
+          "AREA_HAS_ACTIVE_SESSION",
+          `Không thể xóa khu vực vì còn ${result.activeTablesCount} bàn đang có phiên khách mở.`,
+          { activeTablesCount: result.activeTablesCount },
+        );
+      }
+      return { deleted: true, id: areaId };
+    },
+
     async createTable(storeId: string, input: CreateTableBody): Promise<AdminTableResponse> {
       for (let attempt = 0; attempt < QR_TOKEN_MAX_RETRIES; attempt += 1) {
         const result = await repository.createTableInTransaction(storeId, {
@@ -343,6 +408,35 @@ export function createAdminService(repository: AdminRepository, options: AdminSe
         );
       }
       return { table: result.table };
+    },
+
+    /**
+     * Permanently deletes a table that has never served any session.
+     * Rejects tables with an active session (`TABLE_HAS_ACTIVE_SESSION`) or past history
+     * (`TABLE_HAS_SESSION_HISTORY`, guiding admins to soft-hide instead).
+     */
+    async deleteTable(storeId: string, tableId: string): Promise<AdminDeleteResponse> {
+      const result = await repository.deleteTableInTransaction(storeId, tableId);
+      if (!result.ok) {
+        if (result.reason === "NOT_FOUND") {
+          throw new AdminAppError(404, "NOT_FOUND", "Không tìm thấy bàn.");
+        }
+        if (result.reason === "TABLE_HAS_ACTIVE_SESSION") {
+          throw new AdminAppError(
+            409,
+            "TABLE_HAS_ACTIVE_SESSION",
+            `Không thể xóa bàn vì đang có phiên khách mở (${result.sessionCode}).`,
+            { sessionCode: result.sessionCode },
+          );
+        }
+        throw new AdminAppError(
+          409,
+          "TABLE_HAS_SESSION_HISTORY",
+          `Không thể xóa vĩnh viễn bàn vì đã có ${result.sessionCount} phiên lịch sử. Hãy dùng "Ẩn bàn" để bảo toàn lịch sử hóa đơn.`,
+          { sessionCount: result.sessionCount },
+        );
+      }
+      return { deleted: true, id: tableId };
     },
 
     async rotateTableQr(storeId: string, tableId: string): Promise<AdminTableResponse> {

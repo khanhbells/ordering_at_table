@@ -33,6 +33,17 @@ export type UpdateCategoryRepoResult =
   | { ok: false; reason: "DUPLICATE_NAME" }
   | { ok: false; reason: "CATEGORY_HAS_ACTIVE_ITEMS"; activeItemsCount: number };
 
+export type DeleteCategoryRepoResult =
+  | { ok: true }
+  | { ok: false; reason: "NOT_FOUND" }
+  | {
+      ok: false;
+      reason: "CATEGORY_HAS_ITEMS";
+      totalItemsCount: number;
+      activeItemsCount: number;
+      inactiveItemsCount: number;
+    };
+
 export type CreateMenuItemRepoResult =
   | { ok: true; item: AdminMenuItemInfo }
   | { ok: false; reason: "CATEGORY_NOT_FOUND" | "CATEGORY_INACTIVE" };
@@ -40,6 +51,11 @@ export type CreateMenuItemRepoResult =
 export type UpdateMenuItemRepoResult =
   | { ok: true; item: AdminMenuItemInfo }
   | { ok: false; reason: "NOT_FOUND" | "CATEGORY_NOT_FOUND" | "CATEGORY_INACTIVE" };
+
+export type DeleteMenuItemRepoResult =
+  | { ok: true }
+  | { ok: false; reason: "NOT_FOUND" }
+  | { ok: false; reason: "MENU_ITEM_IN_ACTIVE_ORDER"; activeOrdersCount: number };
 
 export type ReplaceModifierGroupsRepoResult =
   | { ok: true; itemId: string; groupIds: string[] }
@@ -59,6 +75,11 @@ export type UpdateAreaRepoResult =
   | { ok: false; reason: "DUPLICATE_NAME" }
   | { ok: false; reason: "AREA_HAS_ACTIVE_SESSION"; activeTablesCount: number };
 
+export type DeleteAreaRepoResult =
+  | { ok: true }
+  | { ok: false; reason: "NOT_FOUND" }
+  | { ok: false; reason: "AREA_HAS_ACTIVE_SESSION"; activeTablesCount: number };
+
 export type CreateTableRepoResult =
   | { ok: true; table: AdminTableInfo }
   | {
@@ -73,6 +94,12 @@ export type UpdateTableRepoResult =
   | { ok: false; reason: "AREA_INACTIVE" }
   | { ok: false; reason: "DUPLICATE_CODE" }
   | { ok: false; reason: "TABLE_HAS_ACTIVE_SESSION"; sessionCode: string };
+
+export type DeleteTableRepoResult =
+  | { ok: true }
+  | { ok: false; reason: "NOT_FOUND" }
+  | { ok: false; reason: "TABLE_HAS_ACTIVE_SESSION"; sessionCode: string }
+  | { ok: false; reason: "TABLE_HAS_SESSION_HISTORY"; sessionCount: number };
 
 export type RotateTableQrRepoResult =
   | { ok: true; table: AdminTableInfo }
@@ -91,6 +118,10 @@ export interface AdminRepository {
     categoryId: string,
     input: UpdateCategoryBody,
   ): Promise<UpdateCategoryRepoResult>;
+  deleteCategoryInTransaction(
+    storeId: string,
+    categoryId: string,
+  ): Promise<DeleteCategoryRepoResult>;
   createMenuItemInTransaction(
     storeId: string,
     input: CreateMenuItemBody,
@@ -100,6 +131,7 @@ export interface AdminRepository {
     itemId: string,
     input: UpdateMenuItemBody,
   ): Promise<UpdateMenuItemRepoResult>;
+  deleteMenuItemInTransaction(storeId: string, itemId: string): Promise<DeleteMenuItemRepoResult>;
   replaceMenuItemModifierGroupsInTransaction(
     storeId: string,
     itemId: string,
@@ -132,6 +164,7 @@ export interface AdminRepository {
     areaId: string,
     input: UpdateAreaBody,
   ): Promise<UpdateAreaRepoResult>;
+  deleteAreaInTransaction(storeId: string, areaId: string): Promise<DeleteAreaRepoResult>;
   createTableInTransaction(
     storeId: string,
     input: CreateTableBody & { qrToken: string },
@@ -141,6 +174,7 @@ export interface AdminRepository {
     tableId: string,
     input: UpdateTableBody,
   ): Promise<UpdateTableRepoResult>;
+  deleteTableInTransaction(storeId: string, tableId: string): Promise<DeleteTableRepoResult>;
   rotateTableQrToken(
     storeId: string,
     tableId: string,

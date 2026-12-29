@@ -6,6 +6,7 @@ interface AdminTableCardProps {
   onToggleActive: (table: AdminTableInfo) => void;
   onRotateQr: (tableId: string) => void;
   onOpenQrPrint: (tableId: string) => void;
+  onDelete: (tableId: string) => void;
 }
 
 export function AdminTableCard({
@@ -14,6 +15,7 @@ export function AdminTableCard({
   onToggleActive,
   onRotateQr,
   onOpenQrPrint,
+  onDelete,
 }: AdminTableCardProps) {
   return (
     <article
@@ -90,6 +92,13 @@ export function AdminTableCard({
             In QR bàn này
           </button>
         ) : null}
+        <button
+          type="button"
+          onClick={() => onDelete(table.id)}
+          className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+        >
+          Xóa
+        </button>
       </div>
     </article>
   );

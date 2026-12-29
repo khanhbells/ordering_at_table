@@ -9,7 +9,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { Database } from "../../db/client.js";
 import { areas, stores, tableSessions, tables } from "../../db/schema.js";
 import { isPgUniqueViolation } from "../../lib/pgError.js";
-import type { AdminRepository } from "./admin.repository.types.js";
+import type { AdminRepository, UpdateTableRepoResult } from "./admin.repository.types.js";
 
 type PgTransaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -199,12 +199,126 @@ async function executeUpdateAreaTx(
   }
 }
 
+/**
+ * Locks a deduplicated set of area rows in deterministic ascending ID order (`ORDER BY id ASC`)
+ * BEFORE acquiring any `tables` row lock.
+ *
+ * Why: `DELETE FROM areas` (`admin.delete.repository.ts`) holds `areas FOR UPDATE` and then
+ * PostgreSQL's `tables.area_id ON DELETE SET NULL` FK trigger acquires `FOR NO KEY UPDATE` on
+ * referencing `tables` rows (`areas -> tables`). Enforcing the same global lock order
+ * `areas (ORDER BY id) -> tables` here eliminates PostgreSQL `40P01` deadlocks between
+ * concurrent `deleteArea` and `updateTable` transactions.
+ */
+async function lockAreasInDeterministicOrder(
+  tx: PgTransaction,
+  storeId: string,
+  areaIds: readonly string[],
+): Promise<Map<string, { id: string; name: string; isActive: boolean }>> {
+  const sortedIds = Array.from(new Set(areaIds)).sort();
+  const lockedMap = new Map<string, { id: string; name: string; isActive: boolean }>();
+  if (sortedIds.length === 0) {
+    return lockedMap;
+  }
+
+  const lockedResult = await tx.execute<{ id: string; name: string; is_active: boolean }>(sql`
+    SELECT id, name, is_active
+    FROM areas
+    WHERE store_id = ${storeId}
+      AND id IN (${sql.join(
+        sortedIds.map((id) => sql`${id}`),
+        sql`, `,
+      )})
+    ORDER BY id ASC
+    FOR UPDATE
+  `);
+
+  for (const row of lockedResult.rows) {
+    lockedMap.set(row.id, {
+      id: row.id,
+      name: row.name,
+      isActive: row.is_active,
+    });
+  }
+  return lockedMap;
+}
+
+type LockedAreaSummary = { id: string; name: string; isActive: boolean };
+
+/**
+ * Validates the target area against the map of areas already locked BEFORE `tables FOR UPDATE`.
+ * Returns `RETRY_AREA_LOCK` if a concurrent transaction moved the table to an area that was
+ * not included in our pre-locked set, avoiding any reverse `tables -> areas` lock acquisition.
+ */
+function resolveLockedTargetArea(params: {
+  initialAreaId: string | null;
+  lockedTable: { area_id: string | null; is_active: boolean };
+  input: UpdateTableBody;
+  lockedAreaIdSet: ReadonlySet<string>;
+  lockedAreas: ReadonlyMap<string, LockedAreaSummary>;
+}):
+  | { ok: true; areaName: string | null }
+  | { ok: false; reason: "RETRY_AREA_LOCK" }
+  | { ok: false; reason: "AREA_NOT_FOUND" }
+  | { ok: false; reason: "AREA_INACTIVE" } {
+  const { initialAreaId, lockedTable, input, lockedAreaIdSet, lockedAreas } = params;
+  const nextAreaId = input.areaId !== undefined ? input.areaId : lockedTable.area_id;
+
+  if (
+    lockedTable.area_id !== initialAreaId &&
+    nextAreaId !== null &&
+    !lockedAreaIdSet.has(nextAreaId)
+  ) {
+    return { ok: false, reason: "RETRY_AREA_LOCK" };
+  }
+
+  if (nextAreaId === null) {
+    return { ok: true, areaName: null };
+  }
+
+  const targetArea = lockedAreas.get(nextAreaId);
+  if (!targetArea) {
+    return { ok: false, reason: "AREA_NOT_FOUND" };
+  }
+
+  const nextIsActive = input.isActive !== undefined ? input.isActive : lockedTable.is_active;
+  const requireActiveArea =
+    nextIsActive && (nextAreaId !== lockedTable.area_id || !lockedTable.is_active);
+  if (requireActiveArea && !targetArea.isActive) {
+    return { ok: false, reason: "AREA_INACTIVE" };
+  }
+
+  return { ok: true, areaName: targetArea.name };
+}
+
+const UPDATE_TABLE_LOCK_MAX_RETRIES = 3;
+
 async function executeUpdateTableTx(
   tx: PgTransaction,
   storeId: string,
   tableId: string,
   input: UpdateTableBody,
-) {
+): Promise<UpdateTableRepoResult | { ok: false; reason: "RETRY_AREA_LOCK" }> {
+  // Step 1: Perform an unlocked pre-read to discover the table's current `area_id` so we can
+  // lock all candidate `areas` rows BEFORE locking `tables` (global lock order: areas -> tables).
+  const preReadResult = await tx.execute<{ id: string; area_id: string | null }>(sql`
+    SELECT id, area_id
+    FROM tables
+    WHERE id = ${tableId} AND store_id = ${storeId}
+  `);
+  const initialTable = preReadResult.rows[0];
+  if (!initialTable) {
+    return { ok: false as const, reason: "NOT_FOUND" as const };
+  }
+
+  // Step 2: Lock unique non-null candidate area IDs (`initialTable.area_id` and `input.areaId`)
+  // in ascending `id` order before acquiring any `tables` lock.
+  const candidateAreaIds = [initialTable.area_id, input.areaId ?? null].filter(
+    (id): id is string => id !== null,
+  );
+  const lockedAreaIdSet = new Set(candidateAreaIds);
+  const lockedAreas = await lockAreasInDeterministicOrder(tx, storeId, candidateAreaIds);
+
+  // Step 3: Lock the target `tables` row FOR UPDATE after all candidate `areas` are locked.
   const lockedTableResult = await tx.execute<{
     id: string;
     area_id: string | null;
@@ -220,16 +334,20 @@ async function executeUpdateTableTx(
     return { ok: false as const, reason: "NOT_FOUND" as const };
   }
 
-  const nextAreaId = input.areaId !== undefined ? input.areaId : lockedTable.area_id;
-  const nextIsActive = input.isActive !== undefined ? input.isActive : lockedTable.is_active;
-  const requireActiveArea =
-    nextIsActive && (nextAreaId !== lockedTable.area_id || !lockedTable.is_active);
-
-  const areaCheck = await resolveAreaForTable(tx, storeId, nextAreaId, requireActiveArea);
+  // Step 4: Validate target area against our pre-locked map (request retry if a concurrent move
+  // introduced an un-locked area, never acquiring new `areas` locks while holding `tables`).
+  const areaCheck = resolveLockedTargetArea({
+    initialAreaId: initialTable.area_id,
+    lockedTable,
+    input,
+    lockedAreaIdSet,
+    lockedAreas,
+  });
   if (!areaCheck.ok) {
     return areaCheck;
   }
 
+  // Step 5: Block deactivating a table with an active guest session, then persist the update.
   const activeSession = await findActiveSessionForTable(tx, tableId);
   if (input.isActive === false && activeSession) {
     return {
@@ -393,7 +511,15 @@ export function createAdminTableRepository(
     },
 
     async updateTableInTransaction(storeId, tableId, input) {
-      return db.transaction((tx) => executeUpdateTableTx(tx, storeId, tableId, input));
+      for (let attempt = 0; attempt < UPDATE_TABLE_LOCK_MAX_RETRIES; attempt += 1) {
+        const result = await db.transaction((tx) =>
+          executeUpdateTableTx(tx, storeId, tableId, input),
+        );
+        if (result.ok || result.reason !== "RETRY_AREA_LOCK") {
+          return result;
+        }
+      }
+      throw new Error("Failed to update table after retrying area lock order");
     },
 
     async rotateTableQrToken(storeId, tableId, newQrToken) {

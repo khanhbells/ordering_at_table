@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  PG_FOREIGN_KEY_VIOLATION_CODE,
   PG_UNIQUE_VIOLATION_CODE,
   getPgError,
   getPgErrorCode,
+  isPgForeignKeyViolation,
   isPgUniqueViolation,
 } from "./pgError.js";
 
@@ -65,5 +67,31 @@ describe("pgError", () => {
 
     expect(isPgUniqueViolation(syntaxErr)).toBe(false);
     expect(isPgUniqueViolation(syntaxErr, "tables_qr_token_unique")).toBe(false);
+  });
+
+  it("detects foreign-key violations (23503) with optional exact or regex constraint match", () => {
+    const fkErr = {
+      cause: {
+        code: PG_FOREIGN_KEY_VIOLATION_CODE,
+        constraint: "table_sessions_table_id_tables_id_fk",
+      },
+    };
+    const fkWithoutConstraint = { code: PG_FOREIGN_KEY_VIOLATION_CODE };
+    const uniqueErr = {
+      code: PG_UNIQUE_VIOLATION_CODE,
+      constraint: "table_sessions_table_id_tables_id_fk",
+    };
+
+    expect(isPgForeignKeyViolation(fkErr)).toBe(true);
+    expect(isPgForeignKeyViolation(fkErr, "table_sessions_table_id_tables_id_fk")).toBe(true);
+    expect(isPgForeignKeyViolation(fkErr, "menu_items_category_id_categories_id_fk")).toBe(false);
+    expect(isPgForeignKeyViolation(fkErr, /table_sessions_table_id/)).toBe(true);
+    expect(isPgForeignKeyViolation(fkErr, /category_id/)).toBe(false);
+
+    expect(isPgForeignKeyViolation(fkWithoutConstraint)).toBe(true);
+    expect(isPgForeignKeyViolation(fkWithoutConstraint, /table_sessions/)).toBe(false);
+
+    expect(isPgForeignKeyViolation(uniqueErr)).toBe(false);
+    expect(isPgForeignKeyViolation(uniqueErr, "table_sessions_table_id_tables_id_fk")).toBe(false);
   });
 });

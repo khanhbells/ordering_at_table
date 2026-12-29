@@ -203,6 +203,27 @@ function throwSessionTransactionFailure(reason: "SESSION_NOT_FOUND" | "SESSION_C
   );
 }
 
+function throwCreateOrderTransactionFailure(
+  result: Exclude<Awaited<ReturnType<GuestRepository["createOrderInTransaction"]>>, { ok: true }>,
+): never {
+  if (result.reason === "ITEM_UNAVAILABLE") {
+    throw new GuestAppError(
+      409,
+      "ITEM_UNAVAILABLE",
+      "Một số món hoặc tùy chọn trong giỏ hiện đã hết hoặc ngừng phục vụ.",
+    );
+  }
+  if (result.reason === "TOO_MANY_PENDING_ORDERS") {
+    throw new GuestAppError(
+      429,
+      "TOO_MANY_PENDING_ORDERS",
+      "Bàn hiện có quá nhiều đơn đang chờ nhân viên xác nhận. Vui lòng chờ nhân viên duyệt đơn trước khi đặt thêm.",
+      { maxPendingOrders: result.maxPendingOrders },
+    );
+  }
+  throwSessionTransactionFailure(result.reason);
+}
+
 export function createGuestService(repository: GuestRepository) {
   return {
     async openTableSession(
@@ -225,11 +246,19 @@ export function createGuestService(repository: GuestRepository) {
         existingSession?.sessionPin ?? null,
       );
 
-      const { created, session } = await repository.openOrReuseActiveSession({
+      const openResult = await repository.openOrReuseActiveSession({
         storeId: context.store.id,
         tableId: context.table.id,
         tableCode: context.table.code,
       });
+      if (!openResult.ok) {
+        throw new GuestAppError(
+          404,
+          "TABLE_NOT_FOUND",
+          "Mã QR bàn không tồn tại hoặc bàn hiện đang tạm ngưng phục vụ.",
+        );
+      }
+      const { created, session } = openResult;
 
       const activeCallStaffRequest = await repository.findActiveCallStaffRequest(session.id);
 
@@ -384,15 +413,7 @@ export function createGuestService(repository: GuestRepository) {
       });
 
       if (!txResult.ok) {
-        if (txResult.reason === "TOO_MANY_PENDING_ORDERS") {
-          throw new GuestAppError(
-            429,
-            "TOO_MANY_PENDING_ORDERS",
-            "Bàn hiện có quá nhiều đơn đang chờ nhân viên xác nhận. Vui lòng chờ nhân viên duyệt đơn trước khi đặt thêm.",
-            { maxPendingOrders: txResult.maxPendingOrders },
-          );
-        }
-        throwSessionTransactionFailure(txResult.reason);
+        throwCreateOrderTransactionFailure(txResult);
       }
 
       return {

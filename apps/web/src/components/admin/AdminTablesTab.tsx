@@ -4,6 +4,7 @@ import { AdminApiClientError, updateAdminArea, updateAdminTable } from "../../li
 import { AdminAreaModal, type AreaModalTarget } from "./AdminAreaModal.js";
 import { AdminRotateQrModal } from "./AdminRotateQrModal.js";
 import { AdminTableCard } from "./AdminTableCard.js";
+import { AdminTableDeleteModal, type TableDeleteTarget } from "./AdminTableDeleteModal.js";
 import { AdminTableModal, type TableModalTarget } from "./AdminTableModal.js";
 
 interface AdminTablesTabProps {
@@ -28,6 +29,8 @@ export function AdminTablesTab({
   const [areaModal, setAreaModal] = useState<AreaModalTarget>(null);
   const [tableModal, setTableModal] = useState<TableModalTarget>(null);
   const [rotateTableId, setRotateTableId] = useState<string | null>(null);
+  // Holds only the entity kind + ID for permanent deletion modal (G2).
+  const [deleteTarget, setDeleteTarget] = useState<TableDeleteTarget>(null);
 
   const visibleTables = useMemo(() => {
     if (areaFilter === "ALL") {
@@ -163,6 +166,13 @@ export function AdminTablesTab({
                   >
                     {area.isActive ? "Ẩn" : "Khôi phục"}
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget({ kind: "area", areaId: area.id })}
+                    className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                  >
+                    Xóa
+                  </button>
                 </div>
               </article>
             ))}
@@ -218,6 +228,7 @@ export function AdminTablesTab({
                 onToggleActive={(targetTable) => void handleQuickToggleTable(targetTable)}
                 onRotateQr={setRotateTableId}
                 onOpenQrPrint={onOpenQrPrintForTable}
+                onDelete={(tableId) => setDeleteTarget({ kind: "table", tableId })}
               />
             ))}
           </div>
@@ -250,6 +261,24 @@ export function AdminTablesTab({
         tables={tablesData.tables}
         onClose={() => setRotateTableId(null)}
         onRefresh={onRefresh}
+        onSuccess={onSuccess}
+        onAuthError={onAuthError}
+        onForbiddenError={onForbiddenError}
+      />
+
+      {/* Hard-delete confirmation modal for areas & tables (SPEC-010) */}
+      <AdminTableDeleteModal
+        target={deleteTarget}
+        areas={tablesData.areas}
+        tables={tablesData.tables}
+        onClose={() => setDeleteTarget(null)}
+        onRefresh={onRefresh}
+        onDeletedArea={(deletedAreaId) => {
+          // Reset area filter to "ALL" if the deleted area was actively selected.
+          if (areaFilter === deletedAreaId) {
+            setAreaFilter("ALL");
+          }
+        }}
         onSuccess={onSuccess}
         onAuthError={onAuthError}
         onForbiddenError={onForbiddenError}

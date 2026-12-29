@@ -11,6 +11,7 @@ import {
 } from "../../lib/adminApi.js";
 import { AdminCategoryModal, type CategoryModalTarget } from "./AdminCategoryModal.js";
 import { AdminItemModifiersModal } from "./AdminItemModifiersModal.js";
+import { AdminMenuDeleteModal, type MenuDeleteTarget } from "./AdminMenuDeleteModal.js";
 import { AdminMenuItemModal, type ItemModalTarget } from "./AdminMenuItemModal.js";
 import { AdminMenuItemRow } from "./AdminMenuItemRow.js";
 
@@ -34,6 +35,8 @@ export function AdminMenuTab({
   const [categoryModal, setCategoryModal] = useState<CategoryModalTarget>(null);
   const [itemModal, setItemModal] = useState<ItemModalTarget>(null);
   const [attachItemId, setAttachItemId] = useState<string | null>(null);
+  // Holds only the entity kind + ID for permanent deletion modal (G2).
+  const [deleteTarget, setDeleteTarget] = useState<MenuDeleteTarget>(null);
 
   const categoryMap = useMemo(() => {
     const map = new Map<string, AdminCategoryInfo>();
@@ -186,6 +189,13 @@ export function AdminMenuTab({
                     >
                       {category.isActive ? "Ẩn" : "Khôi phục"}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget({ kind: "category", categoryId: category.id })}
+                      className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                    >
+                      Xóa
+                    </button>
                   </div>
                 </article>
               );
@@ -242,6 +252,7 @@ export function AdminMenuTab({
                 onAttachModifiers={setAttachItemId}
                 onEdit={(itemId) => setItemModal({ mode: "edit", itemId })}
                 onToggleActive={(targetItem) => void handleQuickToggleItemActive(targetItem)}
+                onDelete={(itemId) => setDeleteTarget({ kind: "item", itemId })}
               />
             ))}
           </div>
@@ -275,6 +286,24 @@ export function AdminMenuTab({
         modifierGroups={menuData.modifierGroups}
         onClose={() => setAttachItemId(null)}
         onRefresh={onRefresh}
+        onSuccess={onSuccess}
+        onAuthError={onAuthError}
+        onForbiddenError={onForbiddenError}
+      />
+
+      {/* Hard-delete confirmation modal for categories & menu items (SPEC-010) */}
+      <AdminMenuDeleteModal
+        target={deleteTarget}
+        categories={menuData.categories}
+        items={menuData.items}
+        onClose={() => setDeleteTarget(null)}
+        onRefresh={onRefresh}
+        onDeletedCategory={(deletedCategoryId) => {
+          // Reset category filter to "ALL" if the deleted category was actively selected.
+          if (selectedCategoryFilter === deletedCategoryId) {
+            setSelectedCategoryFilter("ALL");
+          }
+        }}
         onSuccess={onSuccess}
         onAuthError={onAuthError}
         onForbiddenError={onForbiddenError}

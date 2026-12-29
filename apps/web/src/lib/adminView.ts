@@ -215,3 +215,59 @@ export function filterPrintableTables(
 export function willOptionDeletionViolateMinSelect(group: AdminModifierGroupInfo): boolean {
   return group.minSelect > 0 && group.options.length - 1 < group.minSelect;
 }
+
+export interface CategoryItemCounts {
+  total: number;
+  active: number;
+  inactive: number;
+}
+
+/**
+ * Counts total, active, and hidden menu items belonging to a category so the delete modal
+ * can explain whether any item (including hidden items) still blocks hard deletion.
+ */
+export function countItemsInCategory(
+  items: readonly AdminMenuItemInfo[],
+  categoryId: string,
+): CategoryItemCounts {
+  let active = 0;
+  let inactive = 0;
+  for (const item of items) {
+    if (item.categoryId !== categoryId) {
+      continue;
+    }
+    if (item.isActive) {
+      active += 1;
+    } else {
+      inactive += 1;
+    }
+  }
+  return { total: active + inactive, active, inactive };
+}
+
+export interface AreaTableCounts {
+  total: number;
+  activeSessionCount: number;
+}
+
+/**
+ * Counts total tables assigned to an area and how many of them currently have an active
+ * guest session (`OPEN` or `BILL_REQUESTED`) to drive delete confirmation warnings.
+ */
+export function countTablesInArea(
+  tables: readonly AdminTableInfo[],
+  areaId: string,
+): AreaTableCounts {
+  let total = 0;
+  let activeSessionCount = 0;
+  for (const table of tables) {
+    if (table.areaId !== areaId) {
+      continue;
+    }
+    total += 1;
+    if (table.activeSession !== null) {
+      activeSessionCount += 1;
+    }
+  }
+  return { total, activeSessionCount };
+}

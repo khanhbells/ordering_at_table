@@ -33,6 +33,7 @@ interface AdminMenuItemRowProps {
   onAttachModifiers: (itemId: string) => void;
   onEdit: (itemId: string) => void;
   onToggleActive: (item: AdminMenuItemInfo) => void;
+  onDelete: (itemId: string) => void;
 }
 
 export function AdminMenuItemRow({
@@ -41,6 +42,7 @@ export function AdminMenuItemRow({
   onAttachModifiers,
   onEdit,
   onToggleActive,
+  onDelete,
 }: AdminMenuItemRowProps) {
   return (
     <article
@@ -101,6 +103,13 @@ export function AdminMenuItemRow({
           className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
         >
           {item.isActive ? "Ẩn món" : "Khôi phục"}
+        </button>
+        <button
+          type="button"
+          onClick={() => onDelete(item.id)}
+          className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+        >
+          Xóa
         </button>
       </div>
     </article>

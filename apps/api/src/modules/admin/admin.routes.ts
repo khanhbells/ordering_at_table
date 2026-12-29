@@ -103,6 +103,17 @@ export function registerAdminRoutes(
       }
     });
 
+    adminApp.delete("/api/admin/categories/:categoryId", async (request, reply) => {
+      try {
+        const user = getAuthenticatedStaffUser(request);
+        const params = adminCategoryIdParamsSchema.parse(request.params);
+        const result = await adminService.deleteCategory(user.storeId, params.categoryId);
+        return reply.code(200).send(result);
+      } catch (error) {
+        return handleAdminRouteError(reply, error);
+      }
+    });
+
     adminApp.post("/api/admin/menu-items", async (request, reply) => {
       try {
         const user = getAuthenticatedStaffUser(request);
@@ -120,6 +131,17 @@ export function registerAdminRoutes(
         const params = adminMenuItemIdParamsSchema.parse(request.params);
         const body = updateMenuItemBodySchema.parse(request.body ?? {});
         const result = await adminService.updateMenuItem(user.storeId, params.itemId, body);
+        return reply.code(200).send(result);
+      } catch (error) {
+        return handleAdminRouteError(reply, error);
+      }
+    });
+
+    adminApp.delete("/api/admin/menu-items/:itemId", async (request, reply) => {
+      try {
+        const user = getAuthenticatedStaffUser(request);
+        const params = adminMenuItemIdParamsSchema.parse(request.params);
+        const result = await adminService.deleteMenuItem(user.storeId, params.itemId);
         return reply.code(200).send(result);
       } catch (error) {
         return handleAdminRouteError(reply, error);
@@ -243,6 +265,17 @@ export function registerAdminRoutes(
       }
     });
 
+    adminApp.delete("/api/admin/areas/:areaId", async (request, reply) => {
+      try {
+        const user = getAuthenticatedStaffUser(request);
+        const params = adminAreaIdParamsSchema.parse(request.params);
+        const result = await adminService.deleteArea(user.storeId, params.areaId);
+        return reply.code(200).send(result);
+      } catch (error) {
+        return handleAdminRouteError(reply, error);
+      }
+    });
+
     adminApp.post("/api/admin/tables", async (request, reply) => {
       try {
         const user = getAuthenticatedStaffUser(request);
@@ -260,6 +293,17 @@ export function registerAdminRoutes(
         const params = adminTableIdParamsSchema.parse(request.params);
         const body = updateTableBodySchema.parse(request.body ?? {});
         const result = await adminService.updateTable(user.storeId, params.tableId, body);
+        return reply.code(200).send(result);
+      } catch (error) {
+        return handleAdminRouteError(reply, error);
+      }
+    });
+
+    adminApp.delete("/api/admin/tables/:tableId", async (request, reply) => {
+      try {
+        const user = getAuthenticatedStaffUser(request);
+        const params = adminTableIdParamsSchema.parse(request.params);
+        const result = await adminService.deleteTable(user.storeId, params.tableId);
         return reply.code(200).send(result);
       } catch (error) {
         return handleAdminRouteError(reply, error);

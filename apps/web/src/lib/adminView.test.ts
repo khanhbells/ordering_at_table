@@ -1,7 +1,13 @@
-import type { AdminModifierGroupInfo, AdminTableInfo } from "@ordering-at-table/shared";
+import type {
+  AdminMenuItemInfo,
+  AdminModifierGroupInfo,
+  AdminTableInfo,
+} from "@ordering-at-table/shared";
 import { describe, expect, it } from "vitest";
 import {
   buildTableGuestQrUrl,
+  countItemsInCategory,
+  countTablesInArea,
   filterPrintableTables,
   findTableById,
   normalizeQrBaseUrl,
@@ -137,5 +143,93 @@ describe("adminView printable tables, G2 lookup, and modifier warning", () => {
         ],
       }),
     ).toBe(false);
+  });
+
+  it("counts total/active/inactive menu items in a category for hard-delete guards (SPEC-010)", () => {
+    const sampleItems: AdminMenuItemInfo[] = [
+      {
+        id: "i1",
+        categoryId: "c1",
+        name: "Phở bò",
+        description: null,
+        basePrice: 60000,
+        imageUrl: null,
+        isAvailable: true,
+        isActive: true,
+        sortOrder: 1,
+        modifierGroupIds: [],
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      },
+      {
+        id: "i2",
+        categoryId: "c1",
+        name: "Phở gà (ẩn)",
+        description: null,
+        basePrice: 55000,
+        imageUrl: null,
+        isAvailable: true,
+        isActive: false,
+        sortOrder: 2,
+        modifierGroupIds: [],
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      },
+      {
+        id: "i3",
+        categoryId: "c2",
+        name: "Trà đá",
+        description: null,
+        basePrice: 5000,
+        imageUrl: null,
+        isAvailable: true,
+        isActive: false,
+        sortOrder: 1,
+        modifierGroupIds: [],
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      },
+    ];
+
+    expect(countItemsInCategory(sampleItems, "c1")).toEqual({ total: 2, active: 1, inactive: 1 });
+    expect(countItemsInCategory(sampleItems, "c2")).toEqual({ total: 1, active: 0, inactive: 1 });
+    expect(countItemsInCategory(sampleItems, "c3")).toEqual({ total: 0, active: 0, inactive: 0 });
+  });
+
+  it("counts total tables and active-session tables in an area for hard-delete guards (SPEC-010)", () => {
+    const tablesWithSession: AdminTableInfo[] = [
+      ...sampleTables,
+      {
+        id: "t4",
+        areaId: "a1",
+        areaName: "Tầng 1",
+        code: "B04",
+        name: "Bàn 04",
+        capacity: 4,
+        qrToken: "tok4",
+        isActive: true,
+        activeSession: {
+          id: "s1",
+          sessionCode: "20261229-B04-1234",
+          status: "BILL_REQUESTED",
+          openedAt: "2026-12-29T00:00:00.000Z",
+        },
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      },
+    ];
+
+    expect(countTablesInArea(tablesWithSession, "a1")).toEqual({
+      total: 3,
+      activeSessionCount: 1,
+    });
+    expect(countTablesInArea(sampleTables, "a1")).toEqual({
+      total: 2,
+      activeSessionCount: 0,
+    });
+    expect(countTablesInArea(tablesWithSession, "a-empty")).toEqual({
+      total: 0,
+      activeSessionCount: 0,
+    });
   });
 });

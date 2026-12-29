@@ -10,10 +10,11 @@ import {
 import { and, eq, inArray } from "drizzle-orm";
 import type { Database } from "../../db/client.js";
 import { areas, serviceRequests, stores, tableSessions, tables } from "../../db/schema.js";
-import { isPgUniqueViolation } from "../../lib/pgError.js";
+import { isPgForeignKeyViolation, isPgUniqueViolation } from "../../lib/pgError.js";
 import type {
   GuestRepository,
   GuestSessionRecord,
+  OpenOrReuseSessionResult,
   RequestBillTransactionResult,
   StoreGeofenceConfig,
 } from "./guest.repository.types.js";
@@ -216,7 +217,7 @@ export function createGuestSessionRepository(
     storeId: string;
     tableId: string;
     tableCode: string;
-  }): Promise<{ created: boolean; session: GuestSessionRecord } | "RETRY_CODE"> => {
+  }): Promise<OpenOrReuseSessionResult | "RETRY_CODE"> => {
     try {
       const [inserted] = await db
         .insert(tableSessions)
@@ -229,16 +230,21 @@ export function createGuestSessionRepository(
         .returning();
 
       if (inserted) {
-        return { created: true, session: toSessionRecord(inserted) };
+        return { ok: true, created: true, session: toSessionRecord(inserted) };
       }
       return "RETRY_CODE";
     } catch (error) {
+      // TOCTOU race (`SPEC-010`): an admin hard-deleted the unused table right after
+      // QR lookup and before `INSERT INTO table_sessions`. Map FK 23503 cleanly to 404.
+      if (isPgForeignKeyViolation(error, "table_sessions_table_id_tables_id_fk")) {
+        return { ok: false, reason: "TABLE_NOT_FOUND" };
+      }
       if (!isPgUniqueViolation(error)) {
         throw error;
       }
       const racedSession = await findActiveSessionByTableId(input.tableId);
       if (racedSession) {
-        return { created: false, session: racedSession };
+        return { ok: true, created: false, session: racedSession };
       }
       if (isPgUniqueViolation(error, "ux_table_sessions_store_code")) {
         return "RETRY_CODE";
@@ -284,7 +290,7 @@ export function createGuestSessionRepository(
     async openOrReuseActiveSession(input) {
       const existing = await findActiveSessionByTableId(input.tableId);
       if (existing) {
-        return { created: false, session: existing };
+        return { ok: true, created: false, session: existing };
       }
 
       for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -296,7 +302,7 @@ export function createGuestSessionRepository(
 
       const fallback = await findActiveSessionByTableId(input.tableId);
       if (fallback) {
-        return { created: false, session: fallback };
+        return { ok: true, created: false, session: fallback };
       }
       throw new Error("Failed to open or reuse active table session");
     },

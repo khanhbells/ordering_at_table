@@ -109,12 +109,32 @@ interface ActiveSessionState extends AdminTableActiveSessionInfo {
   tableId: string;
 }
 
+interface HistoricalSessionState {
+  id: string;
+  storeId: string;
+  tableId: string;
+  sessionCode: string;
+  status: "CLOSED" | "CANCELLED";
+}
+
 interface OrderItemSnapshotRecord {
   id: string;
+  orderId: string;
+  storeId: string;
+  orderStatus:
+    | "PENDING"
+    | "CONFIRMED"
+    | "PREPARING"
+    | "READY"
+    | "SERVED"
+    | "REJECTED"
+    | "CANCELLED";
+  itemStatus: "PENDING" | "PREPARING" | "READY" | "SERVED" | "CANCELLED";
   menuItemId: string | null;
   itemNameSnapshot: string;
   unitPriceSnapshot: number;
   modifiersSnapshot: ModifierSnapshotItem[];
+  lineTotal: number;
 }
 
 function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
@@ -355,13 +375,20 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
     },
   ];
 
+  const historicalSessions: HistoricalSessionState[] = [];
+
   const historicalOrderItems: OrderItemSnapshotRecord[] = [
     {
       id: "99000000-0000-4000-8000-000000000001",
+      orderId: "98000000-0000-4000-8000-000000000001",
+      storeId: STORE_A_ID,
+      orderStatus: "SERVED",
+      itemStatus: "SERVED",
       menuItemId: ITEM_A1_ID,
       itemNameSnapshot: "Phở bò đặc biệt",
       unitPriceSnapshot: 65000,
       modifiersSnapshot: [{ group: "Kích cỡ", option: "Tô lớn", price_delta: 10000 }],
+      lineTotal: 75000,
     },
   ];
 
@@ -485,6 +512,29 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
       return { ok: true, category: info };
     },
 
+    async deleteCategoryInTransaction(storeId, categoryId) {
+      const idx = categoriesList.findIndex((c) => c.id === categoryId && c.storeId === storeId);
+      if (idx === -1) {
+        return { ok: false, reason: "NOT_FOUND" };
+      }
+      const catItems = itemsList.filter(
+        (i) => i.storeId === storeId && i.categoryId === categoryId,
+      );
+      if (catItems.length > 0) {
+        const activeItemsCount = catItems.filter((i) => i.isActive).length;
+        const inactiveItemsCount = catItems.length - activeItemsCount;
+        return {
+          ok: false,
+          reason: "CATEGORY_HAS_ITEMS",
+          totalItemsCount: catItems.length,
+          activeItemsCount,
+          inactiveItemsCount,
+        };
+      }
+      categoriesList.splice(idx, 1);
+      return { ok: true };
+    },
+
     async createMenuItemInTransaction(storeId, input) {
       const category = categoriesList.find(
         (c) => c.id === input.categoryId && c.storeId === storeId,
@@ -553,6 +603,42 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
             .map((l) => l.modifierGroupId),
         },
       };
+    },
+
+    async deleteMenuItemInTransaction(storeId, itemId) {
+      const idx = itemsList.findIndex((i) => i.id === itemId && i.storeId === storeId);
+      if (idx === -1) {
+        return { ok: false, reason: "NOT_FOUND" };
+      }
+      const activeOrderStatuses = new Set(["PENDING", "CONFIRMED", "PREPARING", "READY"]);
+      const activeOrderIds = new Set(
+        historicalOrderItems
+          .filter(
+            (oi) =>
+              oi.storeId === storeId &&
+              oi.menuItemId === itemId &&
+              oi.itemStatus !== "CANCELLED" &&
+              activeOrderStatuses.has(oi.orderStatus),
+          )
+          .map((oi) => oi.orderId),
+      );
+      if (activeOrderIds.size > 0) {
+        return {
+          ok: false,
+          reason: "MENU_ITEM_IN_ACTIVE_ORDER",
+          activeOrdersCount: activeOrderIds.size,
+        };
+      }
+      itemsList.splice(idx, 1);
+      // Simulate ON DELETE CASCADE on menu_item_modifier_groups
+      itemGroupLinks = itemGroupLinks.filter((l) => l.menuItemId !== itemId);
+      // Simulate ON DELETE SET NULL on order_items.menu_item_id while keeping snapshots immutable
+      for (const orderItem of historicalOrderItems) {
+        if (orderItem.menuItemId === itemId) {
+          orderItem.menuItemId = null;
+        }
+      }
+      return { ok: true };
     },
 
     async replaceMenuItemModifierGroupsInTransaction(storeId, itemId, groupIds) {
@@ -730,6 +816,36 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
       return { ok: true, area: info };
     },
 
+    async deleteAreaInTransaction(storeId, areaId) {
+      const idx = areasList.findIndex((a) => a.id === areaId && a.storeId === storeId);
+      if (idx === -1) {
+        return { ok: false, reason: "NOT_FOUND" };
+      }
+      const areaTableIds = new Set(
+        tablesList.filter((t) => t.storeId === storeId && t.areaId === areaId).map((t) => t.id),
+      );
+      const activeTableIds = new Set(
+        activeSessions
+          .filter((s) => s.storeId === storeId && areaTableIds.has(s.tableId))
+          .map((s) => s.tableId),
+      );
+      if (activeTableIds.size > 0) {
+        return {
+          ok: false,
+          reason: "AREA_HAS_ACTIVE_SESSION",
+          activeTablesCount: activeTableIds.size,
+        };
+      }
+      areasList.splice(idx, 1);
+      // Simulate ON DELETE SET NULL on tables.area_id
+      for (const table of tablesList) {
+        if (table.storeId === storeId && table.areaId === areaId) {
+          table.areaId = null;
+        }
+      }
+      return { ok: true };
+    },
+
     async createTableInTransaction(storeId, input) {
       if (input.areaId !== null) {
         const area = areasList.find((a) => a.id === input.areaId && a.storeId === storeId);
@@ -798,6 +914,33 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
       if (input.isActive !== undefined) target.isActive = input.isActive;
       target.updatedAt = new Date().toISOString();
       return { ok: true, table: buildTableInfo(target) };
+    },
+
+    async deleteTableInTransaction(storeId, tableId) {
+      const idx = tablesList.findIndex((t) => t.id === tableId && t.storeId === storeId);
+      if (idx === -1) {
+        return { ok: false, reason: "NOT_FOUND" };
+      }
+      const active = activeSessions.find((s) => s.storeId === storeId && s.tableId === tableId);
+      if (active) {
+        return {
+          ok: false,
+          reason: "TABLE_HAS_ACTIVE_SESSION",
+          sessionCode: active.sessionCode,
+        };
+      }
+      const sessionCount = historicalSessions.filter(
+        (s) => s.storeId === storeId && s.tableId === tableId,
+      ).length;
+      if (sessionCount > 0) {
+        return {
+          ok: false,
+          reason: "TABLE_HAS_SESSION_HISTORY",
+          sessionCount,
+        };
+      }
+      tablesList.splice(idx, 1);
+      return { ok: true };
     },
 
     async rotateTableQrToken(storeId, tableId, newQrToken) {
@@ -1021,8 +1164,50 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
           })),
       }));
     },
-    async findSessionContextById() {
-      return null;
+    async findSessionContextById(sessionId) {
+      const active = activeSessions.find((s) => s.id === sessionId);
+      if (!active) return null;
+      const store = storesMap.get(active.storeId);
+      const table = tablesList.find((t) => t.id === active.tableId);
+      if (!store || !table) return null;
+      return {
+        store: {
+          id: store.id,
+          name: store.name,
+          slug: store.slug,
+          address: store.address,
+          geofenceEnabled: store.geofenceEnabled,
+          geofenceRadiusM: store.geofenceRadiusM,
+          taxRateBps: store.taxRateBps,
+          vietqr: buildVietQrInfo({
+            bankCode: store.vietqrBankCode,
+            accountNo: store.vietqrAccountNo,
+            accountName: store.vietqrAccountName,
+          }),
+          autoConfirmOrder: store.autoConfirmOrder,
+          latitude: store.latitude,
+          longitude: store.longitude,
+          geofenceFallbackMode: store.geofenceFallbackMode,
+        },
+        table: {
+          id: table.id,
+          code: table.code,
+          name: table.name,
+          capacity: table.capacity,
+          qrToken: table.qrToken,
+          isActive: table.isActive,
+        },
+        session: {
+          id: active.id,
+          storeId: active.storeId,
+          tableId: active.tableId,
+          sessionCode: active.sessionCode,
+          sessionPin: null,
+          status: active.status,
+          guestCount: null,
+          openedAt: active.openedAt,
+        },
+      };
     },
     async createOrGetOpenCallStaffRequest() {
       throw new Error("unused");
@@ -1030,8 +1215,21 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
     async requestBillInTransaction() {
       throw new Error("unused");
     },
-    async findOrderableMenuItemsByIds() {
-      return [];
+    async findOrderableMenuItemsByIds(storeId, itemIds) {
+      return itemsList
+        .filter((i) => i.storeId === storeId && itemIds.includes(i.id))
+        .map((i) => {
+          const cat = categoriesList.find((c) => c.id === i.categoryId);
+          return {
+            id: i.id,
+            name: i.name,
+            basePrice: i.basePrice,
+            isActive: i.isActive,
+            isAvailable: i.isAvailable,
+            categoryIsActive: cat?.isActive ?? false,
+            modifierGroups: [],
+          };
+        });
     },
     async createOrderInTransaction() {
       throw new Error("unused");
@@ -1069,8 +1267,10 @@ function createTestHarness(options?: { qrTokenGenerator?: () => string }) {
     disabledAdminToken,
     usersList,
     activeSessions,
+    historicalSessions,
     historicalOrderItems,
     optionsList,
+    getItemGroupLinks: () => itemGroupLinks,
   };
 }
 
@@ -1668,5 +1868,485 @@ describe("Admin API (SPEC-005)", () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe("Admin Hard Delete API (SPEC-010)", () => {
+  it("AC-1: enforces 401 auth/revocation, 403 STAFF RBAC, 403 cookie CSRF, 400 UUID validation, and 404 cross-store isolation across all 4 DELETE endpoints", async () => {
+    const { app, adminToken, staffToken, disabledAdminToken, usersList } = createTestHarness();
+    const adminCookie = `${STAFF_SESSION_COOKIE_NAME}=${adminToken}`;
+    const unknownId = "00000000-0000-4000-8000-000000000999";
+
+    const deleteEndpoints = [
+      `/api/admin/categories/${CAT_A1_ID}`,
+      `/api/admin/menu-items/${ITEM_A1_ID}`,
+      `/api/admin/areas/${AREA_A1_ID}`,
+      `/api/admin/tables/${TABLE_A1_ID}`,
+    ];
+    const invalidUuidEndpoints = [
+      "/api/admin/categories/not-a-uuid",
+      "/api/admin/menu-items/not-a-uuid",
+      "/api/admin/areas/not-a-uuid",
+      "/api/admin/tables/not-a-uuid",
+    ];
+    const crossStoreEndpoints = [
+      `/api/admin/categories/${CAT_B1_ID}`,
+      `/api/admin/menu-items/${ITEM_B1_ID}`,
+      `/api/admin/areas/${AREA_B1_ID}`,
+      `/api/admin/tables/${TABLE_B1_ID}`,
+    ];
+    const missingEndpoints = [
+      `/api/admin/categories/${unknownId}`,
+      `/api/admin/menu-items/${unknownId}`,
+      `/api/admin/areas/${unknownId}`,
+      `/api/admin/tables/${unknownId}`,
+    ];
+
+    try {
+      for (const url of deleteEndpoints) {
+        const unauth = await app.inject({ method: "DELETE", url });
+        expect(unauth.statusCode).toBe(401);
+        expect(unauth.json().error.code).toBe("AUTH_REQUIRED");
+
+        const disabled = await app.inject({
+          method: "DELETE",
+          url,
+          headers: { authorization: `Bearer ${disabledAdminToken}` },
+        });
+        expect(disabled.statusCode).toBe(401);
+        expect(disabled.json().error.code).toBe("AUTH_REQUIRED");
+
+        const staff = await app.inject({
+          method: "DELETE",
+          url,
+          headers: { authorization: `Bearer ${staffToken}` },
+        });
+        expect(staff.statusCode).toBe(403);
+        expect(staff.json().error.code).toBe("FORBIDDEN");
+
+        const csrfMissingOrigin = await app.inject({
+          method: "DELETE",
+          url,
+          headers: { cookie: adminCookie },
+        });
+        expect(csrfMissingOrigin.statusCode).toBe(403);
+        expect(csrfMissingOrigin.json().error).toMatchObject({
+          code: "FORBIDDEN",
+          details: { reason: "CSRF_ORIGIN_MISMATCH" },
+        });
+
+        const csrfEvilOrigin = await app.inject({
+          method: "DELETE",
+          url,
+          headers: { cookie: adminCookie, origin: "https://evil.attacker.example" },
+        });
+        expect(csrfEvilOrigin.statusCode).toBe(403);
+      }
+
+      for (const url of invalidUuidEndpoints) {
+        const res = await app.inject({
+          method: "DELETE",
+          url,
+          headers: { authorization: `Bearer ${adminToken}` },
+        });
+        expect(res.statusCode).toBe(400);
+        expect(res.json().error.code).toBe("VALIDATION_ERROR");
+      }
+
+      for (const url of [...crossStoreEndpoints, ...missingEndpoints]) {
+        const res = await app.inject({
+          method: "DELETE",
+          url,
+          headers: { authorization: `Bearer ${adminToken}` },
+        });
+        expect(res.statusCode).toBe(404);
+        expect(res.json().error.code).toBe("NOT_FOUND");
+      }
+
+      // Revoking token_version blocks all 4 DELETE endpoints immediately
+      const adminUser = usersList.find((u) => u.id === ADMIN_A_ID);
+      if (adminUser) adminUser.tokenVersion += 1;
+
+      for (const url of deleteEndpoints) {
+        const revoked = await app.inject({
+          method: "DELETE",
+          url,
+          headers: { cookie: adminCookie, origin: "http://localhost:5173" },
+        });
+        expect(revoked.statusCode).toBe(401);
+        expect(revoked.json().error.code).toBe("AUTH_REQUIRED");
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("AC-2: deletes empty category (releasing name), and blocks deletion when active or inactive items remain", async () => {
+    const { app, adminToken } = createTestHarness();
+    const adminCookie = `${STAFF_SESSION_COOKIE_NAME}=${adminToken}`;
+
+    try {
+      // Blocked when category has active items
+      const blockedActive = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/categories/${CAT_A1_ID}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(blockedActive.statusCode).toBe(409);
+      expect(blockedActive.json().error.code).toBe("CATEGORY_HAS_ITEMS");
+      expect(blockedActive.json().error.details).toEqual({
+        totalItemsCount: 1,
+        activeItemsCount: 1,
+        inactiveItemsCount: 0,
+      });
+
+      // Hide the only item -> still blocked because hidden item belongs to the category
+      await app.inject({
+        method: "PATCH",
+        url: `/api/admin/menu-items/${ITEM_A1_ID}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { isActive: false },
+      });
+
+      const blockedInactiveOnly = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/categories/${CAT_A1_ID}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(blockedInactiveOnly.statusCode).toBe(409);
+      expect(blockedInactiveOnly.json().error.code).toBe("CATEGORY_HAS_ITEMS");
+      expect(blockedInactiveOnly.json().error.details).toEqual({
+        totalItemsCount: 1,
+        activeItemsCount: 0,
+        inactiveItemsCount: 1,
+      });
+
+      // Create an empty category and delete via cookie + allowlisted Origin
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/admin/categories",
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { name: "Tráng miệng tạm", sortOrder: 5 },
+      });
+      expect(created.statusCode).toBe(201);
+      const emptyCatId = created.json().category.id as string;
+
+      const deleted = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/categories/${emptyCatId}`,
+        headers: { cookie: adminCookie, origin: "http://localhost:5173" },
+      });
+      expect(deleted.statusCode).toBe(200);
+      expect(deleted.json()).toEqual({ deleted: true, id: emptyCatId });
+
+      // Double-delete returns clean 404 NOT_FOUND
+      const secondDelete = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/categories/${emptyCatId}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(secondDelete.statusCode).toBe(404);
+
+      // Name can be reused after hard delete
+      const recreated = await app.inject({
+        method: "POST",
+        url: "/api/admin/categories",
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { name: "Tráng miệng tạm", sortOrder: 5 },
+      });
+      expect(recreated.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("AC-3: blocks deleting menu item in active order, deletes safely when only historical/cancelled, preserves snapshots, and rejects deleted item on guest order", async () => {
+    const { app, adminToken, historicalOrderItems, getItemGroupLinks } = createTestHarness();
+
+    try {
+      // Attach an in-flight PENDING order line referencing ITEM_A1_ID
+      const activeOrderLineId = "99000000-0000-4000-8000-000000000002";
+      historicalOrderItems.push({
+        id: activeOrderLineId,
+        orderId: "98000000-0000-4000-8000-000000000002",
+        storeId: STORE_A_ID,
+        orderStatus: "PREPARING",
+        itemStatus: "PREPARING",
+        menuItemId: ITEM_A1_ID,
+        itemNameSnapshot: "Phở bò đặc biệt",
+        unitPriceSnapshot: 65000,
+        modifiersSnapshot: [],
+        lineTotal: 65000,
+      });
+
+      const blocked = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/menu-items/${ITEM_A1_ID}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(blocked.statusCode).toBe(409);
+      expect(blocked.json().error.code).toBe("MENU_ITEM_IN_ACTIVE_ORDER");
+      expect(blocked.json().error.details).toEqual({ activeOrdersCount: 1 });
+
+      // Cancel that single order line inside the active order -> deletion is now allowed
+      const activeLine = historicalOrderItems.find((oi) => oi.id === activeOrderLineId);
+      if (activeLine) {
+        activeLine.itemStatus = "CANCELLED";
+      }
+
+      const deleted = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/menu-items/${ITEM_A1_ID}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(deleted.statusCode).toBe(200);
+      expect(deleted.json()).toEqual({ deleted: true, id: ITEM_A1_ID });
+
+      // Modifier link cascaded cleanly
+      expect(getItemGroupLinks().some((l) => l.menuItemId === ITEM_A1_ID)).toBe(false);
+
+      // Historical order_items: menu_item_id -> null, snapshot columns 100% immutable
+      const servedSnapshot = historicalOrderItems[0];
+      expect(servedSnapshot?.menuItemId).toBeNull();
+      expect(servedSnapshot?.itemNameSnapshot).toBe("Phở bò đặc biệt");
+      expect(servedSnapshot?.unitPriceSnapshot).toBe(65000);
+      expect(servedSnapshot?.modifiersSnapshot).toEqual([
+        { group: "Kích cỡ", option: "Tô lớn", price_delta: 10000 },
+      ]);
+      expect(servedSnapshot?.lineTotal).toBe(75000);
+
+      // Guest menu no longer returns deleted item
+      const guestMenu = await app.inject({
+        method: "GET",
+        url: "/api/public/tables/qr-b01-initial-token/menu",
+      });
+      expect(guestMenu.statusCode).toBe(200);
+      expect(guestMenu.json().categories[0].items).toEqual([]);
+
+      // Guest attempting to order deleted item from stale client cart gets 409 ITEM_UNAVAILABLE
+      const guestOrder = await app.inject({
+        method: "POST",
+        url: `/api/public/sessions/${SESSION_A1_ID}/orders`,
+        payload: {
+          latitude: 10.7769,
+          longitude: 106.7009,
+          items: [{ menuItemId: ITEM_A1_ID, quantity: 1, modifierOptionIds: [] }],
+        },
+      });
+      expect(guestOrder.statusCode).toBe(409);
+      expect(guestOrder.json().error.code).toBe("ITEM_UNAVAILABLE");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("AC-4: blocks deleting area with active session, and deletes idle area detaching active/hidden tables to null", async () => {
+    const { app, adminToken } = createTestHarness();
+
+    try {
+      // AREA_A1_ID has TABLE_A1_ID with an OPEN session -> 409 AREA_HAS_ACTIVE_SESSION
+      const blocked = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/areas/${AREA_A1_ID}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(blocked.statusCode).toBe(409);
+      expect(blocked.json().error.code).toBe("AREA_HAS_ACTIVE_SESSION");
+      expect(blocked.json().error.details).toEqual({ activeTablesCount: 1 });
+
+      // Create an area with 1 active idle table and 1 hidden idle table
+      const areaRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/areas",
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { name: "Sân vườn tạm", sortOrder: 3 },
+      });
+      const gardenAreaId = areaRes.json().area.id as string;
+
+      const tActive = await app.inject({
+        method: "POST",
+        url: "/api/admin/tables",
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { areaId: gardenAreaId, code: "SV01", name: "Bàn SV01", isActive: true },
+      });
+      const tHidden = await app.inject({
+        method: "POST",
+        url: "/api/admin/tables",
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { areaId: gardenAreaId, code: "SV02", name: "Bàn SV02", isActive: false },
+      });
+      const sv01Id = tActive.json().table.id as string;
+      const sv02Id = tHidden.json().table.id as string;
+
+      const deleted = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/areas/${gardenAreaId}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(deleted.statusCode).toBe(200);
+      expect(deleted.json()).toEqual({ deleted: true, id: gardenAreaId });
+
+      // Both tables are now detached to "Khu vực chung" (areaId = null, areaName = null)
+      const tablesSnap = await app.inject({
+        method: "GET",
+        url: "/api/admin/tables",
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      const allTables = tablesSnap.json().tables as Array<{
+        id: string;
+        areaId: string | null;
+        areaName: string | null;
+      }>;
+      expect(allTables.find((t) => t.id === sv01Id)).toMatchObject({
+        areaId: null,
+        areaName: null,
+      });
+      expect(allTables.find((t) => t.id === sv02Id)).toMatchObject({
+        areaId: null,
+        areaName: null,
+      });
+
+      // Area name can be reused after hard delete
+      const recreated = await app.inject({
+        method: "POST",
+        url: "/api/admin/areas",
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { name: "Sân vườn tạm", sortOrder: 3 },
+      });
+      expect(recreated.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("AC-5: deletes unused table (revoking QR & freeing code), blocks active session and historical sessions while preserving soft-hide", async () => {
+    const { app, adminToken, historicalSessions } = createTestHarness();
+
+    try {
+      // Table with OPEN session -> 409 TABLE_HAS_ACTIVE_SESSION
+      const blockedActive = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/tables/${TABLE_A1_ID}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(blockedActive.statusCode).toBe(409);
+      expect(blockedActive.json().error.code).toBe("TABLE_HAS_ACTIVE_SESSION");
+      expect(blockedActive.json().error.details).toEqual({
+        sessionCode: "20261228-B01-ABCD",
+      });
+
+      // Create table with historical CLOSED & CANCELLED sessions -> 409 TABLE_HAS_SESSION_HISTORY
+      const histTableRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/tables",
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { areaId: AREA_A1_ID, code: "HIST01", name: "Bàn Lịch Sử", capacity: 4 },
+      });
+      const histTableId = histTableRes.json().table.id as string;
+
+      historicalSessions.push(
+        {
+          id: "91000000-0000-4000-8000-000000000001",
+          storeId: STORE_A_ID,
+          tableId: histTableId,
+          sessionCode: "20261227-HIST01-AAAA",
+          status: "CLOSED",
+        },
+        {
+          id: "91000000-0000-4000-8000-000000000002",
+          storeId: STORE_A_ID,
+          tableId: histTableId,
+          sessionCode: "20261227-HIST01-BBBB",
+          status: "CANCELLED",
+        },
+      );
+
+      const blockedHistory = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/tables/${histTableId}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(blockedHistory.statusCode).toBe(409);
+      expect(blockedHistory.json().error.code).toBe("TABLE_HAS_SESSION_HISTORY");
+      expect(blockedHistory.json().error.details).toEqual({ sessionCount: 2 });
+
+      // Soft-hide (PATCH { isActive: false }) still works normally on table with history
+      const softHidden = await app.inject({
+        method: "PATCH",
+        url: `/api/admin/tables/${histTableId}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { isActive: false },
+      });
+      expect(softHidden.statusCode).toBe(200);
+      expect(softHidden.json().table.isActive).toBe(false);
+
+      // Create unused table (0 sessions) -> hard delete succeeds
+      const unusedTableRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/tables",
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { areaId: AREA_A1_ID, code: "TMP01", name: "Bàn Nháp", capacity: 2 },
+      });
+      expect(unusedTableRes.statusCode).toBe(201);
+      const unusedTableId = unusedTableRes.json().table.id as string;
+      const unusedQrToken = unusedTableRes.json().table.qrToken as string;
+
+      const deleted = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/tables/${unusedTableId}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(deleted.statusCode).toBe(200);
+      expect(deleted.json()).toEqual({ deleted: true, id: unusedTableId });
+
+      // Old QR token immediately returns 404 TABLE_NOT_FOUND on both menu & session endpoints
+      const qrMenu = await app.inject({
+        method: "GET",
+        url: `/api/public/tables/${unusedQrToken}/menu`,
+      });
+      expect(qrMenu.statusCode).toBe(404);
+      expect(qrMenu.json().error.code).toBe("TABLE_NOT_FOUND");
+
+      const qrSession = await app.inject({
+        method: "POST",
+        url: `/api/public/tables/${unusedQrToken}/session`,
+        payload: {},
+      });
+      expect(qrSession.statusCode).toBe(404);
+      expect(qrSession.json().error.code).toBe("TABLE_NOT_FOUND");
+
+      // Table code can be reused after hard delete
+      const recreated = await app.inject({
+        method: "POST",
+        url: "/api/admin/tables",
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { areaId: AREA_A1_ID, code: "TMP01", name: "Bàn Mới", capacity: 4 },
+      });
+      expect(recreated.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("AC-2 fallback: omits misleading '(0 đang hiện, 0 đang ẩn)' breakdown when deleteCategory hits PG 23503 fallback counts", async () => {
+    const { createAdminService } = await import("./admin.service.js");
+    const service = createAdminService({
+      async deleteCategoryInTransaction() {
+        return {
+          ok: false,
+          reason: "CATEGORY_HAS_ITEMS",
+          totalItemsCount: 1,
+          activeItemsCount: 0,
+          inactiveItemsCount: 0,
+        };
+      },
+    } as unknown as AdminRepository);
+
+    await expect(service.deleteCategory(STORE_A_ID, CAT_A1_ID)).rejects.toMatchObject({
+      statusCode: 409,
+      code: "CATEGORY_HAS_ITEMS",
+      message:
+        "Không thể xóa danh mục vì vẫn còn món ăn thuộc danh mục này. Hãy chuyển hoặc xóa hết món trước.",
+    });
   });
 });

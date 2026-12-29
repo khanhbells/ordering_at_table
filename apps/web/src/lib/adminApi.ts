@@ -102,6 +102,18 @@ export function updateAdminCategory(
   );
 }
 
+/**
+ * Permanently deletes an empty category (`DELETE /api/admin/categories/:categoryId`).
+ */
+export function deleteAdminCategory(categoryId: string): Promise<AdminDeleteResponse> {
+  return requestAdminJson<AdminDeleteResponse>(
+    `/api/admin/categories/${encodeURIComponent(categoryId)}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
 export function createAdminMenuItem(body: CreateMenuItemBody): Promise<AdminMenuItemResponse> {
   return requestAdminJson<AdminMenuItemResponse>("/api/admin/menu-items", {
     method: "POST",
@@ -118,6 +130,18 @@ export function updateAdminMenuItem(
     {
       method: "PATCH",
       body,
+    },
+  );
+}
+
+/**
+ * Permanently deletes a menu item (`DELETE /api/admin/menu-items/:itemId`).
+ */
+export function deleteAdminMenuItem(itemId: string): Promise<AdminDeleteResponse> {
+  return requestAdminJson<AdminDeleteResponse>(
+    `/api/admin/menu-items/${encodeURIComponent(itemId)}`,
+    {
+      method: "DELETE",
     },
   );
 }
@@ -215,6 +239,15 @@ export function updateAdminArea(areaId: string, body: UpdateAreaBody): Promise<A
   });
 }
 
+/**
+ * Permanently deletes an area without active sessions (`DELETE /api/admin/areas/:areaId`).
+ */
+export function deleteAdminArea(areaId: string): Promise<AdminDeleteResponse> {
+  return requestAdminJson<AdminDeleteResponse>(`/api/admin/areas/${encodeURIComponent(areaId)}`, {
+    method: "DELETE",
+  });
+}
+
 export function createAdminTable(body: CreateTableBody): Promise<AdminTableResponse> {
   return requestAdminJson<AdminTableResponse>("/api/admin/tables", {
     method: "POST",
@@ -229,6 +262,15 @@ export function updateAdminTable(
   return requestAdminJson<AdminTableResponse>(`/api/admin/tables/${encodeURIComponent(tableId)}`, {
     method: "PATCH",
     body,
+  });
+}
+
+/**
+ * Permanently deletes an unused table (`DELETE /api/admin/tables/:tableId`).
+ */
+export function deleteAdminTable(tableId: string): Promise<AdminDeleteResponse> {
+  return requestAdminJson<AdminDeleteResponse>(`/api/admin/tables/${encodeURIComponent(tableId)}`, {
+    method: "DELETE",
   });
 }
 
